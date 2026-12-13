@@ -6,6 +6,7 @@ Message/FSMContext/CallbackQuery, реальный сервис на SQLite из
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date
 
 import pytest
@@ -437,17 +438,22 @@ async def test_export_json_contains_all_sections(flo_db):
 async def test_period_lifecycle_open_close_unknown(flo_db):
     service, db = flo_db
     await flo.mark_period(db, 1, date(2026, 10, 1), None, 0)          # открытый
-    await flo.mark_period(db, 1, date(2026, 10, 29), date(2026, 11, 2), 0)  # закрытый
-    periods = await flo.load_periods(db, 1)
-    assert len(periods) == 2
-    open_p = next(p for p in periods if p[0] == date(2026, 10, 1))
-    assert open_p[1] is None and open_p[2] is False
+    # B15: пока есть открытый период, новый период не может начаться позже —
+    # триггер БД отклоняет пересечение, а не молча создаёт вторую запись.
+    with pytest.raises(sqlite3.IntegrityError, match="PERIOD_OVERLAP"):
+        await flo.mark_period(db, 1, date(2026, 10, 29), date(2026, 11, 2), 0)
 
     # Закрытие открытого периода.
     assert await flo.close_open_period(db, 1, date(2026, 10, 5), 1) is True
     periods = await flo.load_periods(db, 1)
     closed = next(p for p in periods if p[0] == date(2026, 10, 1))
     assert closed[1] == date(2026, 10, 5)
+
+    # После закрытия следующий период допустим.
+    await flo.mark_period(db, 1, date(2026, 10, 29), date(2026, 11, 2), 0)
+    periods = await flo.load_periods(db, 1)
+    assert len(periods) == 2
+    assert next(p for p in periods if p[0] == date(2026, 10, 29))[1] == date(2026, 11, 2)
 
     # Повторное закрытие — открытых нет.
     assert await flo.close_open_period(db, 1, date(2026, 10, 6), 2) is False

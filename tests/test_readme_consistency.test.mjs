@@ -10,6 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const readme = readFileSync(join(root, "README.md"), "utf8");
 const worker = readFileSync(join(root, "worker.js"), "utf8");
+const pythonBase = readFileSync(join(root, "duoplan", "db", "base.py"), "utf8");
 const appVersion = worker.match(/const APP_VERSION = "([^"]+)";/)?.[1];
 const schemaVersion = worker.match(/const DB_SCHEMA_VERSION = "([^"]+)";/)?.[1];
 
@@ -22,6 +23,12 @@ test("версия в README совпадает с APP_VERSION и DB_SCHEMA_VERS
   const current = readme.match(/Текущая версия — `([^`]+)`/)?.[1];
   ok(current, "в README нет поля «Текущая версия»");
   equal(current, appVersion, `README: текущая версия ${current} ≠ APP_VERSION ${appVersion}`);
+});
+
+test("README указывает текущую схему JSON-конверта", () => {
+  const schema = Number(worker.match(/const EXPORT_FILE_SCHEMA = (\d+);/)?.[1]);
+  ok(Number.isInteger(schema), "EXPORT_FILE_SCHEMA в worker.js не найден");
+  ok(readme.includes(`текущая JSON-схема конверта — \`${schema}\``), "README отстаёт от EXPORT_FILE_SCHEMA");
 });
 
 test("раздел «Версия» не дублирует номер релиза вручную", () => {
@@ -40,6 +47,19 @@ test("граница backfill в README совпадает с SHARE_BACKFILL_INT
   const cutoff = worker.match(/const SHARE_BACKFILL_INTRODUCED = "([^"]+)";/)?.[1];
   ok(cutoff, "SHARE_BACKFILL_INTRODUCED в worker.js не найдена");
   ok(readme.includes(cutoff), `README не упоминает границу backfill ${cutoff}`);
+});
+
+test("README не дублирует версию схемы Python-бота числом", () => {
+  const schemaVersion = Number(pythonBase.match(/^SCHEMA_VERSION\s*=\s*(\d+)$/m)?.[1]);
+  ok(Number.isInteger(schemaVersion), "SCHEMA_VERSION в duoplan/db/base.py не найден");
+  const sectionStart = readme.lastIndexOf("### Python-бот");
+  ok(sectionStart !== -1, "раздел локального Python-бота не найден");
+  const section = readme.slice(sectionStart).split(/\r?\n## /)[0];
+  const versionLine = section.match(/PRAGMA user_version[^\n]*/)?.[0];
+  ok(versionLine, "в разделе Python-бота не описан PRAGMA user_version");
+  equal(/сейчас\s+`\d+`/i.test(versionLine), false,
+    "README не должен вручную дублировать текущую версию схемы");
+  ok(versionLine.includes("SCHEMA_VERSION"), "README должен ссылаться на SCHEMA_VERSION");
 });
 
 test("список миграций в README совпадает с файлами migrations/*.sql", () => {

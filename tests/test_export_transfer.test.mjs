@@ -59,6 +59,7 @@ const buildApi = new Function(
     extractBraced("function validateAsciiArt"),
     extractBraced("function wishUrl"),
     extractBraced("function validTimeZone"),
+    extractBraced("function contactNewId"),
     extractBraced("function localDay"),
     extractLine("const MOVIE_GROUP_TYPES = "),
     extractLine("const MOVIE_GROUP_TITLE_MAX = "),
@@ -88,37 +89,56 @@ function resultsFor(sql, rows) {
   if (sql.includes("FROM movie_groups g")) return rows.movieGroups || [];
   if (sql.includes("FROM movies")) return rows.movies || [];
   if (sql.includes("FROM trips")) return rows.trips || [];
+  if (sql.includes("FROM cycle")) return rows.cycle || [];
   return [];
 }
 
 // Мок D1: SELECT-ы отдают подготовленные строки, INSERT-ы собираются в
 // queries и получают последовательные last_row_id (как настоящий D1).
-function makeEnv({ pair, rows = {}, body = {}, tgId = 777, changesFor = () => 1, firstFor = () => undefined }) {
+function makeEnv({ pair, rows = {}, body = {}, tgId = 777, gender = "male", changesFor = () => 1, firstFor = () => undefined, allFor = () => undefined }) {
   const queries = [];
   let rowId = 1000;
   const groupLinks = new Map();
+  const applyWrite = (sql, args) => {
+    let changes = changesFor(sql, args);
+    // Учёт реально вставленных связей группы: импорт сверяет фактическое
+    // число связей, а не длину входного массива. Условные DELETE теперь
+    // входят в тот же batch, поэтому мок проверяет их условие сам.
+    if (changes > 0 && sql.includes("INTO movie_group_items(")) {
+      groupLinks.set(args[1], (groupLinks.get(args[1]) || 0) + 1);
+    }
+    if (sql.includes("DELETE FROM movie_group_items")) {
+      changes = groupLinks.get(args[0]) >= 2 ? 0 : 1;
+      if (changes > 0) groupLinks.set(args[0], 0);
+    }
+    if (sql.includes("DELETE FROM movie_groups")) {
+      changes = groupLinks.get(args[0]) >= 2 ? 0 : 1;
+    }
+    return { meta: { changes, last_row_id: ++rowId } };
+  };
   const db = {
+    // B14: весь импорт исполняется одним batch — мок считает изменения
+    // по тем же правилам, что и отдельный run().
+    async batch(statements = []) {
+      return statements.map((statement) => applyWrite(statement._sql, statement._args));
+    },
     prepare(sql) {
       return {
+        first: async () => (sql.includes("MAX(id)") ? { max: 1000 } : null),
         bind(...args) {
           queries.push({ sql, args });
           return {
-            run: async () => {
-              const changes = changesFor(sql, args);
-              // Учёт реально вставленных связей группы: импорт сверяет
-              // фактическое число связей, а не длину входного массива.
-              if (changes > 0 && sql.includes("INTO movie_group_items(")) {
-                groupLinks.set(args[1], (groupLinks.get(args[1]) || 0) + 1);
-              }
-              if (changes > 0 && sql.includes("DELETE FROM movie_group_items")) {
-                groupLinks.set(args[0], 0);
-              }
-              return { meta: { changes, last_row_id: ++rowId } };
+            _sql: sql,
+            _args: args,
+            run: async () => applyWrite(sql, args),
+            all: async () => {
+              const custom = allFor(sql, args);
+              return { results: custom !== undefined ? custom : resultsFor(sql, rows) };
             },
-            all: async () => ({ results: resultsFor(sql, rows) }),
             first: async () => {
               const custom = firstFor(sql, args);
               if (custom !== undefined) return custom;
+              if (sql.includes("MAX(id)")) return { max: 1000 };
               // COUNT связей группы — по факту вставок, а не по моку.
               if (sql.includes("COUNT(*) AS n FROM movie_group_items")) {
                 return { n: groupLinks.get(args[0]) || 0 };
@@ -137,10 +157,10 @@ function makeEnv({ pair, rows = {}, body = {}, tgId = 777, changesFor = () => 1,
     async () => {},
     async () => ({ id: tgId, first_name: "Тест" }),
     new Function(`${extractBraced("function validTimeZone")}; return validTimeZone;`)(),
-    async () => ({ tg_id: tgId }),
+    async () => ({ tg_id: tgId, gender }),
     async () => {},
     async () => body,
-    async () => ({ user: { tg_id: tgId }, pair }),
+    async () => ({ user: { tg_id: tgId, gender }, pair }),
     async () => pair,
     async () => [],
     async (env, method, form) => {
@@ -162,7 +182,7 @@ const callImport = (env0) => env0.api(env0.request, env0.env, new URL("https://d
 // ------------------------------------------------------------------
 test("B6: группа кино выгружается с составом, типом и порядком частей", async () => {
   const env0 = makeEnv({
-    pair: { id: 3, timezone: "Europe/Moscow" },
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
     body: { sections: { movie_groups: "all" } },
     rows: {
       movieGroups: [
@@ -207,9 +227,10 @@ test("B6: импорт группы создаёт стопку и связи с
     [groupId, 1002, 1]
   ], "порядок или id частей неверны");
   // Просмотренная часть создаётся просмотренной, а не сбрасывается в «хочу».
-  const watchedInsert = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO movies"))[1];
-  equal(watchedInsert.args[13], 1, "watched части группы потерян");
-  equal(watchedInsert.args[14], 500, "дата просмотра части потеряна");
+  const watchedInsert = env0.queries.filter((q) => q.sql.includes("INTO movies("))[1];
+  // B14: первый bind — заранее зарезервированный локальный id курса/фильма.
+  equal(watchedInsert.args[14], 1, "watched части группы потерян");
+  equal(watchedInsert.args[15], 500, "дата просмотра части потеряна");
   deepStrictEqual(response.data, { ok: true, counts: { movie_groups: 1 }, skipped: {} });
 });
 
@@ -238,8 +259,8 @@ test("B6: повторный импорт той же группы не созд
         { imdb_id: "tt0167261", title: "Две башни", year: 2002, kind: "movie" }
       ]
     }] } },
-    // Группа с таким id уже есть: INSERT OR IGNORE ничего не меняет.
-    changesFor: (sql) => (sql.includes("INTO movie_groups(") ? 0 : 1)
+    // Группа с таким id уже есть: повторная стопка не создаётся.
+    firstFor: (sql) => (sql.includes("FROM movie_groups") ? { id: "g-1" } : undefined)
   });
   const response = await callImport(env0);
   equal(env0.queries.filter((q) => q.sql.includes("INTO movie_group_items(")).length, 0, "связи группы продублированы");
@@ -257,8 +278,10 @@ test("B6: часть уже в другой группе — стопка не �
         { imdb_id: "tt0167261", title: "Две башни", year: 2002, kind: "movie" }
       ]
     }] } },
+    allFor: (sql) => (sql.includes("FROM movies")
+      ? [...existing].map(([imdb_id, row]) => ({ id: row.id, imdb_id }))
+      : undefined),
     firstFor: (sql, args) => {
-      if (sql.includes("FROM movies")) return existing.get(args[1]) || null;
       // 502 уже состоит в другой группе (UNIQUE(movie_id)).
       if (sql.includes("SELECT group_id FROM movie_group_items")) return args[0] === 502 ? { group_id: "other" } : null;
       return undefined;
@@ -306,7 +329,9 @@ test("B10: разные imdb_id, сошедшиеся в один фильм, н
         { imdb_id: "tt0903747", title: "Братство кольца", year: 2001, kind: "movie" }
       ]
     }] } },
-    firstFor: (sql) => (sql.includes("FROM movies") ? { id: 700 } : undefined)
+    allFor: (sql) => (sql.includes("FROM movies")
+      ? [{ id: 700, imdb_id: "tt0120737" }, { id: 700, imdb_id: "tt0903747" }]
+      : undefined)
   });
   const response = await callImport(env0);
   equal(env0.queries.filter((q) => q.sql.includes("INTO movie_groups(")).length, 0, "создана группа из одной части");
@@ -374,7 +399,8 @@ test("B7: импорт создаёт копилку, взносы и привя
   const response = await callImport(env0);
   const savingInsert = env0.queries.find((q) => q.sql.startsWith("INSERT INTO savings("));
   ok(savingInsert, "копилка не создана");
-  deepStrictEqual(savingInsert.args, [3, 777, "shared", "На море", 100000, 30000, 100]);
+  // B14: id копилки резервируется до batch и становится первым bind-ом.
+  deepStrictEqual(savingInsert.args, [1001, 3, 777, "shared", "На море", 100000, 30000, 100]);
   const deposits = env0.queries.filter((q) => q.sql.includes("INSERT INTO savings_deposits"));
   deepStrictEqual(deposits.map((q) => q.args), [
     [1001, 888, 20000, 110],
@@ -464,6 +490,19 @@ test("B9: импорт поездок без копилок возвращает
   equal(env0.queries.find((q) => q.sql.startsWith("INSERT INTO trips(")).args[8], null);
   deepStrictEqual(response.data.warnings, [{ code: "TRIPS_SAVINGS_UNLINKED", count: 1 }]);
   deepStrictEqual(response.data.skipped, {}, "непривязанная поездка не должна считаться дублем");
+});
+
+test("B12: экспорт Фло сохраняет ID курса и ссылку мед-лога", async () => {
+  const env0 = makeEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: { cycle: "all" } },
+    rows: { cycle: [
+      { kind: "med", med_key: "41", day: "2026-10-01", note: "Магний", created_at: 1 },
+      { kind: "med_log", med_key: "41", day: "2026-10-02", med_name: "Магний", created_at: 2 }
+    ] }
+  });
+  const envelope = await exportEnvelope(env0);
+  deepStrictEqual(envelope.sections.cycle.map((row) => [row.kind, row.med_key]), [["med", "41"], ["med_log", "41"]]);
 });
 
 test("B9: импорт поездок вместе с копилкой не даёт предупреждений", async () => {

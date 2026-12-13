@@ -60,12 +60,12 @@ const rows = [
     m_kind: "bbt", m_value: 36.6, m_unit: "C", m_result: null, m_time: "07:10", created_at: 3
   },
   {
-    kind: "med", day: "2026-11-03", end_date: "2026-12-01", note: "Витамин | D3",
+    kind: "med", day: "2026-11-03", end_date: "2026-12-01", note: "Витамин | D3", med_key: "41",
     med_dosage: "1 капс.", category: "supplement", form: "capsule", schedule: "1 раз в день", status: "active", created_at: 4
   },
   {
     kind: "med_log", day: "2026-11-03", note: "после еды", med_name: "Витамин | D3",
-    med_time: "08:00", med_status: "taken", dose_taken: "1 капс.", created_at: 5
+    med_time: "08:00", med_status: "taken", dose_taken: "1 капс.", med_key: "41", created_at: 5
   }
 ];
 
@@ -79,13 +79,16 @@ test("mapper сохраняет kind и поля всех пяти типов Ф
   equal(mapped[3].category, "supplement");
   equal(mapped[3].name, "Витамин | D3", "имя препарата должно быть без склеенной дозы");
   equal(mapped[3].dosage, "1 капс.", "доза должна ехать отдельным полем");
+  equal(mapped[3].med_key, "41");
   equal(mapped[4].dose_taken, "1 капс.");
+  equal(mapped[4].med_key, "41");
 });
 
 test("конверт включает секцию Фло целиком, поля строк не теряются", () => {
   const mapped = rows.map(EXPORT_ROW_MAPPERS.cycle);
   const envelope = buildExportEnvelope("тест", { cycle: mapped });
   deepStrictEqual(envelope.sections.cycle, mapped, "строки Фло искажаются при сборке файла");
+  equal(envelope.schema, 3);
   const roundtrip = JSON.parse(JSON.stringify(envelope));
   // вертикальная черта в пользовательском тексте не ломает разбор файла
   equal(roundtrip.sections.cycle[1].note, "заметка | с вертикальной чертой\nи второй строкой");
@@ -107,5 +110,5 @@ test("UNION ALL в EXPORT_SQL.cycle имеет одинаковое число �
     }
     return count;
   });
-  deepStrictEqual(counts, [40, 40, 40, 40, 40], "колонки веток UNION разошлись (med_dosage добавлен во все)");
+  deepStrictEqual(counts, [41, 41, 41, 41, 41], "колонки веток UNION разошлись (med_key добавлен во все)");
 });

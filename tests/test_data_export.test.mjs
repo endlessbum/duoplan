@@ -264,7 +264,7 @@ test("маршрут: фильтры приватности по состава�
   // Специальная валидация файла: импорт отличает файл DuoPlan по шапке.
   equal(envelope.app, "duoplan");
   equal(envelope.kind, "duoplan-export");
-  equal(envelope.schema, 2);
+  equal(envelope.schema, 3);
   equal(envelope.version, APP_VERSION);
   ok(Number.isInteger(envelope.exported_at) && envelope.exported_at > 0, "нет времени выгрузки");
   // Пустые секции в файл не попадают.
@@ -363,7 +363,7 @@ test("конверт: пустые секции не попадают в фай�
   const envelope = build("2026.11.20.119", { plans: [{ id: 1 }], places: [], memories: [{ id: 2 }] });
   equal(envelope.app, "duoplan");
   equal(envelope.kind, "duoplan-export");
-  equal(envelope.schema, 2);
+  equal(envelope.schema, 3);
   equal(envelope.version, "2026.11.20.119");
   ok(Number.isInteger(envelope.exported_at));
   deepStrictEqual(Object.keys(envelope.sections), ["plans", "memories"], "пустые секции должны пропускаться");

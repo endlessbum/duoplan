@@ -2863,23 +2863,14 @@ async function api(request, env, url, ctx = null) {
       if (!name) throw new HttpError(400, "Укажите имя", "INVALID_NAME");
       const surname = body.surname ? String(body.surname).trim().slice(0, 120) : null;
       const comment = body.comment ? String(body.comment).trim().slice(0, 500) : null;
-      const rawPhones = Array.isArray(body.phones) ? body.phones.map(String) : [];
-      if (!rawPhones.length || rawPhones.length > CONTACT_MAX_PHONES) {
-        throw new HttpError(400, `Номеров — от 1 до ${CONTACT_MAX_PHONES}`, "INVALID_PHONES");
-      }
-      const phones = [];
-      for (const raw of rawPhones) {
-        const norm = contactNormalizePhone(raw);
-        if (!norm) throw new HttpError(400, "Введите полный номер — 10 цифр после +7", "INVALID_PHONE");
-        if (!phones.includes(norm)) phones.push(norm);
-      }
+      const phones = contactPhonesFromInput(body.phones);
       if (!phones.length) throw new HttpError(400, "Введите хотя бы один номер", "INVALID_PHONES");
       const id = body.id ? Number(body.id) : null;
       // Конфликт имён — только внутри своего списка, точное совпадение без учёта регистра.
       const existing = (await env.DB.prepare("SELECT id, name, comment FROM contacts WHERE pair_id=? AND owner_id=?")
         .bind(pair.id, user.tg_id).all()).results || [];
-      const conflict = existing.find(c => c.id !== id && String(c.name || "").trim().toLowerCase() === name.toLowerCase());
-      if (conflict && !comment && !conflict.comment) {
+      const conflict = existing.find(c => c.id !== id && contactNameConflict({ name, comment }, c));
+      if (conflict) {
         throw new HttpError(409, "Имя занято. Укажите наводящую информацию в комментарии или измените имя", "NAME_TAKEN");
       }
       await contactWriteRetry(async () => {
@@ -3115,9 +3106,9 @@ async function api(request, env, url, ctx = null) {
       }
       // Один открытый период и никаких пересечений: противоречивая фактическая
       // история ломает прогноз, статистику и календарь. Тот же старт — это
-      // обновление конца (upsert ниже), а не новый период.
-      const existing = (await env.DB.prepare("SELECT id,start_date,end_date,end_unknown FROM cycle_periods WHERE tg_id=? ORDER BY start_date ASC, id ASC")
-        .bind(user.tg_id).all()).results || [];
+      // обновление конца (upsert ниже), а не новый период. B15: условие
+      // проверяется в самой SQL-записи, а не отдельным чтением до неё —
+      // параллельные запросы не могут оба пройти проверку.
       const newEnd = end || null;
       const newUnknown = !newEnd && body.end_unknown === true ? 1 : 0;
       if (newEnd && body.end_unknown === true) {
@@ -3125,18 +3116,26 @@ async function api(request, env, url, ctx = null) {
       }
       // «Конец не помним» (end_unknown=1) — не открытый период и не
       // бесконечное кровотечение: он закончен не позже следующего старта.
-      const merged = [
-        ...existing.filter(p => p.start_date !== start)
-          .map(p => ({ start: p.start_date, end: p.end_date, end_unknown: Number(p.end_unknown) })),
-        { start, end: newEnd, end_unknown: newUnknown }
-      ];
-      const overlap = cyclePeriodsOverlapError(merged);
-      if (overlap) {
-        throw new HttpError(409, "Месячные пересекаются с уже отмеченными", overlap);
+      let result;
+      try {
+        result = await env.DB.prepare(`INSERT INTO cycle_periods(tg_id,start_date,end_date,end_unknown,created_at,updated_at)
+          SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
+            SELECT 1 FROM cycle_periods old
+            WHERE old.tg_id=? AND old.start_date<>?
+              AND old.start_date <= COALESCE(?, CASE WHEN ?=1 THEN
+                (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=? AND p.start_date>?) ELSE '9999-12-31' END)
+              AND COALESCE(old.end_date, CASE WHEN old.end_unknown=1 THEN date(?, '-1 day') ELSE '9999-12-31' END) >= ?
+          )
+          ON CONFLICT(tg_id,start_date) DO UPDATE SET end_date=excluded.end_date, end_unknown=excluded.end_unknown, updated_at=excluded.updated_at`)
+          .bind(user.tg_id, start, end, newUnknown, stamp, stamp, user.tg_id, start, end,
+            newUnknown, user.tg_id, start, start, start).run();
+      } catch (error) {
+        if (String(error?.message || error).includes("PERIOD_OVERLAP")) {
+          throw new HttpError(409, "Месячные пересекаются с уже отмеченными", "PERIOD_OVERLAP");
+        }
+        throw error;
       }
-      await env.DB.prepare(`INSERT INTO cycle_periods(tg_id,start_date,end_date,end_unknown,created_at,updated_at) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(tg_id,start_date) DO UPDATE SET end_date=excluded.end_date, end_unknown=excluded.end_unknown, updated_at=excluded.updated_at`)
-        .bind(user.tg_id, start, end, newUnknown, stamp, stamp).run();
+      if (!result.meta?.changes) throw new HttpError(409, "Месячные пересекаются с уже отмеченными", "PERIOD_OVERLAP");
       return json(await cycleState(env, user.tg_id, timezone));
     }
     // Импорт прошлых периодов пакетом (для уже онбордированных): та же
@@ -3583,9 +3582,23 @@ async function api(request, env, url, ctx = null) {
       }
       let changed;
       try {
-        changed = await env.DB.prepare("UPDATE cycle_periods SET start_date=?, end_date=?, end_unknown=?, updated_at=? WHERE tg_id=? AND start_date=?")
-          .bind(start, end, newUnknown, stamp, user.tg_id, original).run();
+        // Условие в самом UPDATE: редактируемая запись исключается по исходной
+        // дате, поэтому сдвиг старта не конфликтует сам с собой. Триггер
+        // миграции 0056 — второй барьер для конкурентных записей.
+        changed = await env.DB.prepare(`UPDATE cycle_periods SET start_date=?, end_date=?, end_unknown=?, updated_at=?
+          WHERE tg_id=? AND start_date=? AND NOT EXISTS (
+            SELECT 1 FROM cycle_periods old
+            WHERE old.tg_id=? AND old.start_date<>?
+              AND old.start_date <= COALESCE(?, CASE WHEN ?=1 THEN
+                (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=? AND p.start_date>?) ELSE '9999-12-31' END)
+              AND COALESCE(old.end_date, CASE WHEN old.end_unknown=1 THEN date(?, '-1 day') ELSE '9999-12-31' END) >= ?
+          )`)
+          .bind(start, end, newUnknown, stamp, user.tg_id, original,
+            user.tg_id, original, end, newUnknown, user.tg_id, start, start, start).run();
       } catch (error) {
+        if (String(error?.message || error).includes("PERIOD_OVERLAP")) {
+          throw new HttpError(409, "Месячные пересекаются с уже отмеченными", "PERIOD_OVERLAP");
+        }
         throw new HttpError(409, "Месячные с этой датой уже есть", "PERIOD_EXISTS");
       }
       if (!changed.meta.changes) throw new HttpError(404, "Такого периода нет", "NOT_FOUND");
@@ -4349,15 +4362,33 @@ async function api(request, env, url, ctx = null) {
         const name = rowText(row, "name", { label: "Имя контакта", max: 120, required: true });
         const surname = rowText(row, "surname", { label: "Фамилия контакта", max: 120 });
         const comment = rowText(row, "comment", { label: "Комментарий контакта", max: 1000 });
-        const phones = String(row?.phones ?? "").split(",").map((p) => p.trim()).filter(Boolean);
-        for (const phone of phones) {
-          if ([...phone].length > 40) throw new HttpError(400, "Файл повреждён: телефон длиннее 40 символов", "INVALID_ROW");
+        let phones;
+        try {
+          phones = contactPhonesFromInput(row?.phones);
+        } catch (error) {
+          throw new HttpError(400, "Файл повреждён: проверьте номера телефона", "INVALID_ROW");
         }
         work.push({
-          section: "contacts", kind: "contact", phones,
+          section: "contacts", kind: "contact", phones, name, comment,
           sql: "INSERT INTO contacts(pair_id,owner_id,name,surname,comment,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
           binds: [pair.id, user.tg_id, name, surname, comment, rowStamp(row), now()]
         });
+      }
+      const importedContacts = work.filter((item) => item.kind === "contact");
+      for (let i = 0; i < importedContacts.length; i++) {
+        for (let j = i + 1; j < importedContacts.length; j++) {
+          if (contactNameConflict(importedContacts[i], importedContacts[j])) {
+            throw new HttpError(400, "Файл повреждён: повторяющееся имя контакта", "INVALID_ROW");
+          }
+        }
+      }
+      const existingContacts = (await env.DB.prepare(
+        "SELECT id,name,comment FROM contacts WHERE pair_id=? AND owner_id=?"
+      ).bind(pair.id, user.tg_id).all()).results || [];
+      for (const item of importedContacts) {
+        if (existingContacts.some((existing) => contactNameConflict(item, existing))) {
+          throw new HttpError(400, "Файл повреждён: имя контакта уже занято", "INVALID_ROW");
+        }
       }
     }
     if (requested.health) {
@@ -4444,7 +4475,7 @@ async function api(request, env, url, ctx = null) {
           const name = rowText(row, "name", { label: "Название препарата Фло", max: 120, required: true });
           const start = rowDate(row, "start_date", { label: "Начало курса Фло", required: true });
           work.push({
-            section: "cycle", kind: "cycle_med", name,
+            section: "cycle", kind: "cycle_med", name, medKey: row.med_key == null ? null : String(row.med_key),
             sql: "INSERT INTO cycle_meds(tg_id,name,dosage,category,form,schedule,status,start_date,end_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             binds: [user.tg_id, name,
               rowText(row, "dosage", { label: "Доза препарата Фло", max: 60 }),
@@ -4458,7 +4489,7 @@ async function api(request, env, url, ctx = null) {
           const date = rowDate(row, "date", { label: "День приёма Фло", required: true });
           const medName = rowText(row, "med_name", { label: "Препарат приёма Фло", max: 120, required: true });
           work.push({
-            section: "cycle", kind: "cycle_med_log", medName, ignore: true,
+            section: "cycle", kind: "cycle_med_log", medName, medKey: row.med_key == null ? null : String(row.med_key), ignore: true,
             sql: "INSERT OR IGNORE INTO cycle_med_logs(med_id,tg_id,date,time,status,dose_taken,note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
             binds: [null, user.tg_id, date,
               rowText(row, "time", { label: "Время приёма Фло", max: 20 }),
@@ -4473,15 +4504,113 @@ async function api(request, env, url, ctx = null) {
       }
     }
 
-    // --- проход 2: вставка ---
+    // B12: связи курсов и журналов Фло разрешаются на первом проходе, до
+    // записи. med-лог может стоять раньше своего курса —_order массива
+    // порядок массива не должен влиять на привязку.
+    const cycleMedItems = work.filter((entry) => entry.kind === "cycle_med");
+    const cycleMedByKey = new Map();
+    const cycleMedsByName = new Map();
+    for (const item of cycleMedItems) {
+      if (item.medKey) {
+        if (cycleMedByKey.has(item.medKey)) {
+          throw new HttpError(400, "Файл повреждён: повторяющийся ключ препарата Фло", "INVALID_ROW");
+        }
+        cycleMedByKey.set(item.medKey, item);
+      }
+      if (item.name) {
+        if (!cycleMedsByName.has(item.name)) cycleMedsByName.set(item.name, []);
+        cycleMedsByName.get(item.name).push(item);
+      }
+    }
+    for (const item of work.filter((entry) => entry.kind === "cycle_med_log")) {
+      if (item.medKey) {
+        item.medSource = cycleMedByKey.get(item.medKey) || null;
+        if (!item.medSource) {
+          throw new HttpError(400, "Файл повреждён: неизвестный ключ препарата Фло", "INVALID_ROW");
+        }
+      } else {
+        const candidates = cycleMedsByName.get(item.medName) || [];
+        // Legacy-файл без ключа: связываем только однозначное совпадение
+        // по имени внутри поставки. Несколько курсов с одним именем —
+        // не угадываем, лог будет пропущен.
+        if (candidates.length === 1) item.medSource = candidates[0];
+        else if (candidates.length > 1) item.ambiguousMedName = true;
+      }
+    }
+
+    // --- проход 2: один атомарный batch на весь импорт (B14) ---
+    // Все связи внутри файла разрешены до записи. D1 не даёт использовать
+    // last_row_id предыдущей операции внутри batch, поэтому зависимые ID
+    // резервируются заранее из MAX(id) каждой таблицы. Ошибка любого
+    // statement откатывает весь batch — частично импортированных секций нет.
     const counts = {};
     const skipped = {};
-    const cycleMedIds = new Map();
+    const statements = [];
+    const addStatement = (sql, binds, meta = {}) => {
+      statements.push({ statement: env.DB.prepare(sql).bind(...binds), ...meta });
+      return statements.length - 1;
+    };
+    const allocateIds = async (table, count) => {
+      if (!count) return [];
+      const head = await env.DB.prepare(`SELECT COALESCE(MAX(id),0) AS max FROM ${table}`).first();
+      const base = Number(head?.max) || 0;
+      return Array.from({ length: count }, (_, i) => base + i + 1);
+    };
+
+    const savingItems = work.filter((entry) => entry.kind === "saving");
+    const contactItems = work.filter((entry) => entry.kind === "contact");
+    const medItems = work.filter((entry) => entry.kind === "cycle_med");
+    const groupItems = work.filter((entry) => entry.kind === "movie_group");
+    const savingIdsAllocated = await allocateIds("savings", savingItems.length);
+    const contactIdsAllocated = await allocateIds("contacts", contactItems.length);
+    const medIdsAllocated = await allocateIds("cycle_meds", medItems.length);
+    const cycleMedIds = new Map(medItems.map((item, index) => [item, medIdsAllocated[index]]));
+
+    // Фильмы групп: существующие ищём одним запросом, новые получают
+    // заранее зарезервированные id до составления batch.
+    const existingMovies = (await env.DB.prepare("SELECT id,imdb_id FROM movies WHERE pair_id=?")
+      .bind(pair.id).all()).results || [];
+    const movieIdByImdb = new Map();
+    for (const row of existingMovies) {
+      if (row.imdb_id && !movieIdByImdb.has(row.imdb_id)) movieIdByImdb.set(row.imdb_id, Number(row.id));
+    }
+    const groupPlans = [];
+    let newMovieCount = 0;
+    for (const item of groupItems) {
+      const parts = [];
+      const seenIds = new Set();
+      for (const part of item.movies) {
+        const existing = movieIdByImdb.get(part.imdbId);
+        if (existing && seenIds.has(existing)) continue;
+        if (existing) seenIds.add(existing);
+        else newMovieCount += 1;
+        parts.push({ part, movieId: existing || null, needsInsert: !existing, grouped: false });
+      }
+      groupPlans.push({ item, parts });
+    }
+    const movieIdsAllocated = await allocateIds("movies", newMovieCount);
+    let movieIdIndex = 0;
+    for (const plan of groupPlans) {
+      const seenIds = new Set();
+      const usable = [];
+      for (const entry of plan.parts) {
+        if (entry.needsInsert) entry.movieId = movieIdsAllocated[movieIdIndex++];
+        const grouped = await env.DB.prepare("SELECT group_id FROM movie_group_items WHERE movie_id=?")
+          .bind(entry.movieId).first();
+        if (grouped || seenIds.has(entry.movieId)) continue;
+        seenIds.add(entry.movieId);
+        usable.push(entry);
+      }
+      plan.usable = usable;
+      plan.groupId = plan.item.groupId || crypto.randomUUID();
+      const exists = await env.DB.prepare("SELECT id FROM movie_groups WHERE id=? AND pair_id=?")
+        .bind(plan.groupId, pair.id).first();
+      plan.exists = !!exists;
+    }
+
     // PD-EXPORT-001: поездки, чья копилка не пришла в этой поставке —
     // связь не восстановлена, клиент покажет это отдельно от дублей.
     let unlinkedTrips = 0;
-    // PD-EXPORT-001: ключ копилки из файла → новый локальный id, чтобы поездка
-    // привязалась к копилке из той же поставки, а не к числу из чужой базы.
     const savingIds = new Map();
     const savingKinds = new Map();
     const pairMemberIds = new Set([user.tg_id, pair.user_a, pair.user_b]
@@ -4493,20 +4622,20 @@ async function api(request, env, url, ctx = null) {
       const id = Number(tgId);
       return Number.isInteger(id) && pairMemberIds.has(id) ? id : Number(user.tg_id);
     };
+
     for (const item of work) {
       if (item.kind === "saving") {
-        const result = await env.DB.prepare("INSERT INTO savings(pair_id,created_by,kind,title,target,collected,created_at) VALUES(?,?,?,?,?,?,?)")
-          .bind(pair.id, user.tg_id, item.savingKind, item.title, item.target, item.collected, item.created_at).run();
-        const savingId = Number(result.meta?.last_row_id);
-        if (Number.isInteger(savingId) && savingId > 0) {
-          if (item.key) savingIds.set(item.key, savingId);
-          savingKinds.set(savingId, item.savingKind);
-          for (const deposit of item.deposits) {
-            await env.DB.prepare("INSERT INTO savings_deposits(saving_id,tg_id,amount,created_at) VALUES(?,?,?,?)")
-              .bind(savingId, depositAuthor(deposit.tgId), deposit.amount, deposit.created_at).run();
-          }
+        const index = savingItems.indexOf(item);
+        const savingId = savingIdsAllocated[index];
+        addStatement("INSERT INTO savings(id,pair_id,created_by,kind,title,target,collected,created_at) VALUES(?,?,?,?,?,?,?,?)",
+          [savingId, pair.id, user.tg_id, item.savingKind, item.title, item.target, item.collected, item.created_at],
+          { section: item.section, counted: true });
+        if (item.key) savingIds.set(item.key, savingId);
+        savingKinds.set(savingId, item.savingKind);
+        for (const deposit of item.deposits) {
+          addStatement("INSERT INTO savings_deposits(saving_id,tg_id,amount,created_at) VALUES(?,?,?,?)",
+            [savingId, depositAuthor(deposit.tgId), deposit.amount, deposit.created_at]);
         }
-        counts[item.section] = (counts[item.section] || 0) + 1;
         continue;
       }
       if (item.kind === "trip") {
@@ -4517,123 +4646,97 @@ async function api(request, env, url, ctx = null) {
         // Ключ был, а копилки в поставке нет — связь не восстановится.
         // Считаем такие поездки для предупреждения в ответе (B9).
         if (item.savingKey && !link) unlinkedTrips += 1;
-        await env.DB.prepare(item.sql).bind(...item.binds, link).run();
-        counts[item.section] = (counts[item.section] || 0) + 1;
+        addStatement(item.sql, [...item.binds, link], { section: item.section, counted: true });
         continue;
       }
       if (item.kind === "movie_group") {
-        const stamp = item.created_at;
-        const movieIds = [];
-        // Один фильм — одна часть группы: локальные id дедуплицируем, даже
-        // если разные входные imdb_id (ручная правка файла, гонка) сошлись
-        // на одной записи movies.
-        const seenMovieIds = new Set();
-        for (const part of item.movies) {
-          let movieId = null;
-          const found = await env.DB.prepare("SELECT id FROM movies WHERE pair_id=? AND imdb_id=?")
-            .bind(pair.id, part.imdbId).first();
-          if (found?.id) {
-            movieId = Number(found.id);
-          } else {
-            const inserted = await env.DB.prepare("INSERT OR IGNORE INTO movies(pair_id,created_by,imdb_id,title,year,kind,rating,rating_source,runtime,seasons,episodes,url,resume_position,watched,watched_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-              .bind(pair.id, user.tg_id, part.imdbId, part.title, part.year, part.kind, part.rating, part.ratingSource,
-                part.runtime, part.seasons, part.episodes, part.url, part.resume, part.watched, part.watchedAt, stamp)
-              .run();
-            if (inserted.meta?.changes > 0) {
-              movieId = Number(inserted.meta.last_row_id);
-            } else {
-              // Гонка/дубль по imdb_id — берём существующую запись.
-              const again = await env.DB.prepare("SELECT id FROM movies WHERE pair_id=? AND imdb_id=?")
-                .bind(pair.id, part.imdbId).first();
-              movieId = again?.id ? Number(again.id) : null;
-            }
-          }
-          if (!movieId || seenMovieIds.has(movieId)) continue;
-          // Один фильм — одна группа (UNIQUE(movie_id)): уже сгруппированную
-          // часть пропускаем, группа соберётся из оставшихся.
-          const grouped = await env.DB.prepare("SELECT group_id FROM movie_group_items WHERE movie_id=?")
-            .bind(movieId).first();
-          if (grouped) continue;
-          seenMovieIds.add(movieId);
-          movieIds.push(movieId);
-        }
-        // Меньше двух частей — это уже не группа: не создаём битую стопку.
-        if (movieIds.length < 2) {
+        const plan = groupPlans.find((entry) => entry.item === item);
+        // Группа с этим id уже есть или собралась меньше двух частей —
+        // не создаём битые связи и не дублируем стопку.
+        if (plan.exists || plan.usable.length < 2) {
           skipped[item.section] = (skipped[item.section] || 0) + 1;
           continue;
         }
-        const groupId = item.groupId || crypto.randomUUID();
-        const created = await env.DB.prepare("INSERT OR IGNORE INTO movie_groups(id,pair_id,title,group_type,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
-          .bind(groupId, pair.id, item.title, item.groupType, user.tg_id, stamp, stamp).run();
-        // Группа с этим id уже есть (повторный импорт того же файла) —
-        // вторую стопку не создаём и связи не дублируем.
-        if (!(created.meta?.changes > 0)) {
-          skipped[item.section] = (skipped[item.section] || 0) + 1;
-          continue;
+        for (const entry of plan.usable) {
+          if (!entry.needsInsert) continue;
+          const part = entry.part;
+          addStatement("INSERT INTO movies(id,pair_id,created_by,imdb_id,title,year,kind,rating,rating_source,runtime,seasons,episodes,url,resume_position,watched,watched_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [entry.movieId, pair.id, user.tg_id, part.imdbId, part.title, part.year, part.kind, part.rating,
+              part.ratingSource, part.runtime, part.seasons, part.episodes, part.url, part.resume,
+              part.watched, part.watchedAt, item.created_at]);
         }
-        for (const [index, movieId] of movieIds.entries()) {
-          await env.DB.prepare("INSERT OR IGNORE INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
-            .bind(pair.id, groupId, movieId, index, user.tg_id, stamp).run();
+        addStatement("INSERT OR IGNORE INTO movie_groups(id,pair_id,title,group_type,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+          [plan.groupId, pair.id, item.title, item.groupType, user.tg_id, item.created_at, item.created_at],
+          { section: item.section, counted: true, ignore: true, groupId: plan.groupId });
+        for (const [index, entry] of plan.usable.entries()) {
+          addStatement("INSERT OR IGNORE INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)",
+            [pair.id, plan.groupId, entry.movieId, index, user.tg_id, item.created_at]);
         }
-        // Проверяем фактическое число связей, а не длину входного массива:
-        // если UNIQUE(movie_id) отбросил часть (гонка с партнёром), группа
-        // не должна остаться стопкой из одной части. Удаляем и её, и связи.
-        const linked = await env.DB.prepare("SELECT COUNT(*) AS n FROM movie_group_items WHERE group_id=? AND pair_id=?")
-          .bind(groupId, pair.id).first();
-        if (Number(linked?.n) < 2) {
-          await env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?")
-            .bind(groupId, pair.id).run();
-          await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?")
-            .bind(groupId, pair.id).run();
-          skipped[item.section] = (skipped[item.section] || 0) + 1;
-          continue;
-        }
-        counts[item.section] = (counts[item.section] || 0) + 1;
+        // Чистка в том же batch: если UNIQUE(movie_id) оставил меньше двух
+        // связей, группа не должна остаться стопкой из одной части.
+        addStatement("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=? AND (SELECT COUNT(*) FROM movie_group_items WHERE group_id=? AND pair_id=?) < 2",
+          [plan.groupId, pair.id, plan.groupId, pair.id]);
+        addStatement("DELETE FROM movie_groups WHERE id=? AND pair_id=? AND NOT EXISTS (SELECT 1 FROM movie_group_items WHERE group_id=? AND pair_id=?)",
+          [plan.groupId, pair.id, plan.groupId, pair.id], { cleanupGroup: plan.groupId });
         continue;
       }
       if (item.kind === "contact") {
-        const result = await env.DB.prepare(item.sql).bind(...item.binds).run();
-        const contactId = result.meta?.last_row_id;
-        counts[item.section] = (counts[item.section] || 0) + 1;
+        const contactId = contactIdsAllocated[contactItems.indexOf(item)];
+        addStatement("INSERT INTO contacts(id,pair_id,owner_id,name,surname,comment,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+          [contactId, pair.id, user.tg_id, item.name, item.surname || null, item.comment || null, item.binds[5], item.binds[6]],
+          { section: item.section, counted: true });
         for (const [i, phone] of item.phones.entries()) {
-          await env.DB.prepare("INSERT OR IGNORE INTO contact_phones(contact_id,phone,sort,created_at) VALUES(?,?,?,?)")
-            .bind(contactId, phone, i, item.binds[5]).run();
+          addStatement("INSERT OR IGNORE INTO contact_phones(contact_id,phone,sort,created_at) VALUES(?,?,?,?)",
+            [contactId, phone, i, item.binds[5]]);
         }
         continue;
       }
       if (item.kind === "cycle_med") {
-        const result = await env.DB.prepare(item.sql).bind(...item.binds).run();
-        if (item.name) cycleMedIds.set(item.name, result.meta?.last_row_id);
-        counts[item.section] = (counts[item.section] || 0) + 1;
+        addStatement("INSERT INTO cycle_meds(id,tg_id,name,dosage,category,form,schedule,status,start_date,end_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          [cycleMedIds.get(item), ...item.binds],
+          { section: item.section, counted: true });
         continue;
       }
-      if (item.kind === "cycle_med_log") {
-        let medId = cycleMedIds.get(item.medName);
-        if (!medId) {
-          const found = await env.DB.prepare("SELECT id FROM cycle_meds WHERE tg_id=? AND name=?")
-            .bind(user.tg_id, item.medName).first();
-          medId = found?.id ?? null;
-        }
-        if (!medId) {
-          // Приёма без препарата в файле нет (экспорт не отдаёт такие) —
-          // считаем пропуском, а не ошибкой.
-          skipped[item.section] = (skipped[item.section] || 0) + 1;
-          continue;
-        }
-        const result = await env.DB.prepare(item.sql).bind(medId, ...item.binds.slice(1)).run();
-        if (!(result.meta?.changes > 0)) {
-          skipped[item.section] = (skipped[item.section] || 0) + 1;
-          continue;
-        }
-        counts[item.section] = (counts[item.section] || 0) + 1;
-        continue;
+      if (item.kind === "cycle_med_log") continue;
+      addStatement(item.sql, item.binds, { section: item.section, counted: true, ignore: !!item.ignore });
+    }
+
+    // Журналы Фло идут после всех курсов: med_key уже разрешён, а ID курса
+    // зарезервирован. Один неоднозначный legacy-лог пропускается, не угадывая.
+    for (const item of work.filter((entry) => entry.kind === "cycle_med_log")) {
+      let medId = item.medSource ? cycleMedIds.get(item.medSource) : null;
+      if (!medId && !item.medKey && !item.ambiguousMedName) {
+        const found = await env.DB.prepare("SELECT id FROM cycle_meds WHERE tg_id=? AND name=?")
+          .bind(user.tg_id, item.medName).all();
+        if (found.results?.length === 1) medId = found.results[0].id;
       }
-      const result = await env.DB.prepare(item.sql).bind(...item.binds).run();
-      if (item.ignore && !(result.meta?.changes > 0)) {
+      if (!medId) {
         skipped[item.section] = (skipped[item.section] || 0) + 1;
         continue;
       }
-      counts[item.section] = (counts[item.section] || 0) + 1;
+      addStatement(item.sql, [medId, ...item.binds.slice(1)],
+        { section: item.section, counted: true, ignore: true });
+    }
+
+    // Один вызов batch = одна транзакция. answers разбираются только после
+    // успешной фиксации: при ошибке ни одна секция не останется записанной.
+    const results = statements.length
+      ? await env.DB.batch(statements.map((entry) => entry.statement))
+      : [];
+    const deletedGroups = new Set();
+    for (const [index, entry] of statements.entries()) {
+      if (entry.cleanupGroup && Number(results[index]?.meta?.changes) > 0) deletedGroups.add(entry.cleanupGroup);
+    }
+    for (const [index, entry] of statements.entries()) {
+      if (!entry.counted || entry.cleanupGroup) continue;
+      const changes = Number(results[index]?.meta?.changes) > 0;
+      if (entry.groupId && deletedGroups.has(entry.groupId)) {
+        skipped[entry.section] = (skipped[entry.section] || 0) + 1;
+      } else if (entry.ignore && !changes) {
+        skipped[entry.section] = (skipped[entry.section] || 0) + 1;
+      } else {
+        counts[entry.section] = (counts[entry.section] || 0) + 1;
+      }
     }
     // Форма ответа без предупреждений не меняется — старые клиенты и тесты
     // получают те же ok/counts/skipped.
@@ -6360,7 +6463,7 @@ const EXPORT_SQL = {
       p.end_unknown, NULL AS bleeding_details,
       NULL AS m_kind, NULL AS m_value, NULL AS m_unit, NULL AS m_result, NULL AS m_time,
       NULL AS category, NULL AS form, NULL AS schedule, NULL AS status,
-      NULL AS med_name, NULL AS med_time, NULL AS med_status, NULL AS dose_taken, p.created_at, NULL AS med_dosage
+      NULL AS med_name, NULL AS med_time, NULL AS med_status, NULL AS dose_taken, p.created_at, NULL AS med_dosage, NULL AS med_key
     FROM cycle_periods p WHERE p.tg_id=?
     UNION ALL
     SELECT 'log', l.date, NULL,
@@ -6370,7 +6473,7 @@ const EXPORT_SQL = {
       NULL, l.bleeding_details,
       NULL, NULL, NULL, NULL, NULL,
       NULL, NULL, NULL, NULL,
-      NULL, NULL, NULL, NULL, l.created_at, NULL AS med_dosage
+      NULL, NULL, NULL, NULL, l.created_at, NULL AS med_dosage, NULL AS med_key
     FROM cycle_logs l WHERE l.tg_id=?
     UNION ALL
     SELECT 'measurement', m.date, NULL,
@@ -6379,7 +6482,7 @@ const EXPORT_SQL = {
       NULL, NULL,
       m.kind, m.value, m.unit, m.result, m.time,
       NULL, NULL, NULL, NULL,
-      NULL, NULL, NULL, NULL, m.created_at, NULL AS med_dosage
+      NULL, NULL, NULL, NULL, m.created_at, NULL AS med_dosage, NULL AS med_key
     FROM cycle_measurements m WHERE m.tg_id=?
     UNION ALL
     SELECT 'med', md.start_date, md.end_date,
@@ -6389,7 +6492,7 @@ const EXPORT_SQL = {
       NULL, NULL,
       NULL, NULL, NULL, NULL, NULL,
       md.category, md.form, md.schedule, md.status,
-      NULL, NULL, NULL, NULL, md.created_at, md.dosage AS med_dosage
+      NULL, NULL, NULL, NULL, md.created_at, md.dosage AS med_dosage, CAST(md.id AS TEXT) AS med_key
     FROM cycle_meds md WHERE md.tg_id=?
     UNION ALL
     SELECT 'med_log', ml.date, NULL,
@@ -6398,7 +6501,7 @@ const EXPORT_SQL = {
       NULL, NULL,
       NULL, NULL, NULL, NULL, NULL,
       NULL, NULL, NULL, NULL,
-      COALESCE(mm.name, ''), ml.time, ml.status, ml.dose_taken, ml.created_at, NULL AS med_dosage
+      COALESCE(mm.name, ''), ml.time, ml.status, ml.dose_taken, ml.created_at, NULL AS med_dosage, CAST(mm.id AS TEXT) AS med_key
     FROM cycle_med_logs ml LEFT JOIN cycle_meds mm ON mm.id=ml.med_id WHERE ml.tg_id=?
     ORDER BY day ASC`
 };
@@ -6621,7 +6724,7 @@ const EXPORT_ROW_MAPPERS = {
     }
     if (row.kind === "med") {
       return {
-        kind: "med", start_date: row.day, end_date: row.end_date || null, name: clean(row.note) || "",
+        kind: "med", med_key: row.med_key == null ? null : String(row.med_key), start_date: row.day, end_date: row.end_date || null, name: clean(row.note) || "",
         dosage: clean(row.med_dosage) || null,
         category: row.category || null, form: row.form || null, schedule: row.schedule || null,
         status: row.status || null, created_at: row.created_at
@@ -6629,7 +6732,7 @@ const EXPORT_ROW_MAPPERS = {
     }
     if (row.kind === "med_log") {
       return {
-        kind: "med_log", date: row.day, med_name: clean(row.med_name) || "",
+        kind: "med_log", med_key: row.med_key == null ? null : String(row.med_key), date: row.day, med_name: clean(row.med_name) || "",
         time: row.med_time || null, status: row.med_status || null,
         dose_taken: row.dose_taken ?? null, note: clean(row.note) || "", created_at: row.created_at
       };
@@ -6661,7 +6764,7 @@ const EXPORT_ROW_MAPPERS = {
 // Импорт schema 1 остаётся совместимым: отсутствующие поля трактуются
 // как прежние значения по умолчанию.
 // ------------------------------------------------------------------
-const EXPORT_FILE_SCHEMA = 2;
+const EXPORT_FILE_SCHEMA = 3;
 
 function buildExportEnvelope(version, payload) {
   const sections = {};
@@ -8472,6 +8575,33 @@ function contactNormalizePhone(raw) {
   return `+7 ${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
 }
 
+function contactPhonesFromInput(value) {
+  const raw = Array.isArray(value) ? value : String(value ?? "").split(",");
+  const phones = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const phone = contactNormalizePhone(item);
+    if (!phone) throw new HttpError(400, "Проверьте номера телефона", "INVALID_PHONE");
+    if (!seen.has(phone)) {
+      seen.add(phone);
+      phones.push(phone);
+    }
+  }
+  if (!phones.length || phones.length > CONTACT_MAX_PHONES) {
+    throw new HttpError(400, `Укажите от 1 до ${CONTACT_MAX_PHONES} номеров`, "INVALID_PHONES");
+  }
+  return phones;
+}
+
+function contactNameKey(value) {
+  return clean(value).toLocaleLowerCase();
+}
+
+function contactNameConflict(left, right) {
+  return contactNameKey(left.name) === contactNameKey(right.name)
+    && !clean(left.comment) && !clean(right.comment);
+}
+
 // Состояние книги: свои контакты + контакты партнёра (читаются оба списка,
 // редактировать можно только свой). Номера группируются под контактом.
 async function contactsState(env, tgId) {
@@ -8614,6 +8744,8 @@ async function ensureSchema(env) {
     `CREATE TABLE IF NOT EXISTS cycle_profiles (tg_id INTEGER PRIMARY KEY,avg_cycle_length INTEGER NOT NULL DEFAULT 28,avg_period_length INTEGER NOT NULL DEFAULT 5,cycle_length_known INTEGER NOT NULL DEFAULT 0,share_enabled INTEGER NOT NULL DEFAULT 0,share_level TEXT NOT NULL DEFAULT 'phases',share_sex INTEGER NOT NULL DEFAULT 0,share_mood INTEGER NOT NULL DEFAULT 0,share_sleep INTEGER NOT NULL DEFAULT 0,share_bbt INTEGER NOT NULL DEFAULT 0,share_confirmed INTEGER NOT NULL DEFAULT 0,context TEXT,onboarded INTEGER NOT NULL DEFAULT 0,notify_enabled INTEGER NOT NULL DEFAULT 0,notify_period INTEGER NOT NULL DEFAULT 1,notify_ovulation INTEGER NOT NULL DEFAULT 1,notify_fertile INTEGER NOT NULL DEFAULT 1,notify_delay INTEGER NOT NULL DEFAULT 1,notify_period_days INTEGER NOT NULL DEFAULT 2,notify_delay_days INTEGER NOT NULL DEFAULT 3,notify_diary INTEGER NOT NULL DEFAULT 0,share_notify INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS cycle_periods (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL,start_date TEXT NOT NULL,end_date TEXT,end_unknown INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(tg_id,start_date))`,
     `CREATE INDEX IF NOT EXISTS idx_cycle_periods_tg_start ON cycle_periods(tg_id,start_date)`,
+    `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_insert BEFORE INSERT ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.tg_id=NEW.tg_id AND old.start_date<>NEW.start_date AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
+    `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_update BEFORE UPDATE OF tg_id,start_date,end_date,end_unknown ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.id<>NEW.id AND old.tg_id=NEW.tg_id AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
     `CREATE TABLE IF NOT EXISTS cycle_logs (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL,date TEXT NOT NULL,flow TEXT,clots INTEGER NOT NULL DEFAULT 0,energy TEXT,mood TEXT,symptoms TEXT,symptoms_clear INTEGER NOT NULL DEFAULT 0,note TEXT,sex TEXT,sex_count INTEGER NOT NULL DEFAULT 1,leakage TEXT,pain_score INTEGER,pain_locations TEXT,life_impact TEXT,mucus TEXT,sleep_hours REAL,sleep_quality TEXT,stress TEXT,sick INTEGER NOT NULL DEFAULT 0,travel INTEGER NOT NULL DEFAULT 0,weight_kg REAL,bleeding_details TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(tg_id,date))`,
     `CREATE INDEX IF NOT EXISTS idx_cycle_logs_tg_date ON cycle_logs(tg_id,date)`,
     // Этап 6/P2: серия измерений (BBT/ЛГ — несколько в день), справочник

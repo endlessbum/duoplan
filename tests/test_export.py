@@ -346,6 +346,122 @@ def test_export_refuses_duplicate_pair_codes(tmp_path):
         dump(db_path)
 
 
+def test_export_restores_savings_before_linked_trips_with_foreign_keys(tmp_path):
+    """Родительская копилка должна быть в SQL раньше связанной поездки."""
+    source = tmp_path / "source.db"
+    con = sqlite3.connect(source)
+    con.executescript(
+        """
+        CREATE TABLE pairs (id INTEGER PRIMARY KEY, code TEXT, name1 TEXT, name2 TEXT,
+          user_a INTEGER, user_b INTEGER, started_at TEXT, together_pts INTEGER,
+          timezone TEXT, awaiting_return INTEGER, last_partner INTEGER,
+          place_pick_id INTEGER, movie_pick_id INTEGER, created_at INTEGER, updated_at INTEGER);
+        CREATE TABLE savings (id INTEGER PRIMARY KEY, pair_id INTEGER, created_by INTEGER,
+          kind TEXT, title TEXT, target INTEGER, collected INTEGER, created_at INTEGER);
+        CREATE TABLE trips (id INTEGER PRIMARY KEY, pair_id INTEGER, created_by INTEGER,
+          title TEXT, note TEXT, visited INTEGER, visited_at INTEGER, visited_by INTEGER,
+          created_at INTEGER, saving_id INTEGER REFERENCES savings(id));
+        INSERT INTO pairs VALUES(1,'ABC','Owner','',10,0,'2026-01-01',0,'Europe/Moscow',0,0,NULL,NULL,1,1);
+        INSERT INTO savings VALUES(7,1,10,'shared','Отпуск',1000,250,2);
+        INSERT INTO trips VALUES(9,1,10,'Море',NULL,0,NULL,NULL,3,7);
+        """
+    )
+    con.commit()
+    con.close()
+
+    sql = dump(source)
+    assert sql.index("INSERT OR REPLACE INTO savings(") < sql.index("INSERT OR REPLACE INTO trips(")
+
+    target = sqlite3.connect(tmp_path / "target.db")
+    target.execute("PRAGMA foreign_keys=ON")
+    target.executescript(
+        """
+        CREATE TABLE pairs (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name1 TEXT, name2 TEXT,
+          user_a INTEGER, user_b INTEGER, started_at TEXT, together_pts INTEGER,
+          timezone TEXT, awaiting_return INTEGER, last_partner INTEGER,
+          place_pick_id INTEGER, movie_pick_id INTEGER, created_at INTEGER, updated_at INTEGER);
+        CREATE TABLE pair_members (tg_id INTEGER PRIMARY KEY, pair_id INTEGER NOT NULL REFERENCES pairs(id), role TEXT NOT NULL, joined_at INTEGER NOT NULL);
+        CREATE TABLE savings (id INTEGER PRIMARY KEY, pair_id INTEGER, created_by INTEGER,
+          kind TEXT, title TEXT, target INTEGER, collected INTEGER, created_at INTEGER,
+          FOREIGN KEY(pair_id) REFERENCES pairs(id));
+        CREATE TABLE savings_deposits (id INTEGER PRIMARY KEY, saving_id INTEGER REFERENCES savings(id),
+          tg_id INTEGER, amount INTEGER, created_at INTEGER);
+        CREATE TABLE trips (id INTEGER PRIMARY KEY, pair_id INTEGER, created_by INTEGER,
+          title TEXT, note TEXT, visited INTEGER, visited_at INTEGER, visited_by INTEGER,
+          created_at INTEGER, saving_id INTEGER REFERENCES savings(id));
+        """
+    )
+    target.executescript(sql)
+    assert target.execute("SELECT saving_id FROM trips WHERE id=9").fetchone() == (7,)
+    target.execute("PRAGMA foreign_key_check")
+    assert target.execute("PRAGMA foreign_key_check").fetchall() == []
+    target.close()
+
+
+
+def test_export_parent_tables_precede_all_linked_children(tmp_path):
+    """B11: FK-зависимые таблицы экспортируются после родителей."""
+    source = tmp_path / "order.db"
+    con = sqlite3.connect(source)
+    for table in (
+        "movies", "movie_groups", "movie_group_items", "movie_ratings",
+        "cycle_meds", "cycle_med_logs",
+    ):
+        columns = [col.strip() for col in TABLES[table].split(",")]
+        con.execute(
+            f"CREATE TABLE {table} ({', '.join(f'{col} TEXT' for col in columns)})"
+        )
+        con.execute(
+            f"INSERT INTO {table} ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            ["1"] * len(columns),
+        )
+    con.commit()
+    con.close()
+
+    sql = dump(source)
+    for parent, child in (
+        ("movies", "movie_ratings"),
+        ("movies", "movie_group_items"),
+        ("movie_groups", "movie_group_items"),
+        ("cycle_meds", "cycle_med_logs"),
+    ):
+        assert sql.index(f"INSERT OR REPLACE INTO {parent}(") < sql.index(
+            f"INSERT OR REPLACE INTO {child}("
+        ), f"{parent} должен экспортироваться раньше {child}"
+
+
+def test_export_parent_tables_precede_all_linked_children(tmp_path):
+    """B11: FK-зависимые таблицы экспортируются после родителей."""
+    source = tmp_path / "order.db"
+    con = sqlite3.connect(source)
+    for table in (
+        "movies", "movie_groups", "movie_group_items", "movie_ratings",
+        "cycle_meds", "cycle_med_logs",
+    ):
+        columns = [col.strip() for col in TABLES[table].split(",")]
+        con.execute(
+            f"CREATE TABLE {table} ({', '.join(f'{col} TEXT' for col in columns)})"
+        )
+        con.execute(
+            f"INSERT INTO {table} ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            ["1"] * len(columns),
+        )
+    con.commit()
+    con.close()
+
+    sql = dump(source)
+    for parent, child in (
+        ("movies", "movie_ratings"),
+        ("movies", "movie_group_items"),
+        ("movie_groups", "movie_group_items"),
+        ("cycle_meds", "cycle_med_logs"),
+    ):
+        assert sql.index(f"INSERT OR REPLACE INTO {parent}(") < sql.index(
+            f"INSERT OR REPLACE INTO {child}("
+        ), f"{parent} должен экспортироваться раньше {child}"
+
 def test_export_fills_show_years_for_pre_0053_schema(tmp_path):
     """BUG-3-04 (аудит 2026-11-23): база до миграции show_years (v18) не
     экспортирует NULL в NOT NULL-колонку D1 — вместо NULL подставляется 0.

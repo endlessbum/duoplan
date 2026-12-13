@@ -90,18 +90,31 @@ const buildApi = new Function(
 // write log so tests can assert what the route persisted.
 function createMockDB(gender = null, periods = [], medExists = true) {
   const writes = [];
+  const overlaps = (start, end) => periods.some((period) => {
+    if (period.start_date === start) return false;
+    const periodEnd = period.end_date || (Number(period.end_unknown) === 1 ? "0000-00-00" : "9999-12-31");
+    return period.start_date <= (end || "9999-12-31") && periodEnd >= start;
+  });
   return {
     writes,
     // Route-level batch (onboard/delete/bulk periods): statements were
     // already bind()ed; report one change per statement so bulk counts work.
     async batch(statements = []) {
-      return statements.map(() => ({ meta: { changes: 1 } }));
+      return statements.map((statement) => {
+        const query = writes.find((write) => write.sql === statement._sql && JSON.stringify(write.args) === JSON.stringify(statement._args));
+        if (query?.sql.includes("INSERT INTO cycle_periods") && query.sql.includes("NOT EXISTS")) {
+          return { meta: { changes: overlaps(query.args[1], query.args[2]) ? 0 : 1 } };
+        }
+        return { meta: { changes: 1 } };
+      });
     },
     prepare(sql) {
       return {
         bind(...args) {
           writes.push({ sql, args });
           return {
+            _sql: sql,
+            _args: args,
             async first() {
               if (sql.includes("SELECT gender FROM users")) {
                 return { gender };
@@ -121,17 +134,13 @@ function createMockDB(gender = null, periods = [], medExists = true) {
               return { results: [] };
             },
             async run() {
+              if (sql.includes("INSERT INTO cycle_periods") && sql.includes("NOT EXISTS")) {
+                return { meta: { changes: overlaps(args[1], args[2]) ? 0 : 1 } };
+              }
               return { meta: { changes: 1 } };
-            },
-            async batch() {
-              return {};
             }
           };
         },
-        // For batch calls used in delete/onboard.
-        async batch() {
-          return {};
-        }
       };
     }
   };
@@ -220,6 +229,17 @@ test("POST /api/cycle/period creates a period for female", async () => {
   const response = await api(request, env, new URL("https://duoplan.test/api/cycle/period"));
   // The mock DB does not store data, but the API returns the (empty) state.
   deepStrictEqual(response.data.periods, []);
+});
+
+test("POST /api/cycle/period validates overlap inside the same D1 batch", async () => {
+  const { api, env, request, writes } = makeEnv({
+    gender: "female",
+    body: { start: "2026-11-10", end: "2026-11-15" },
+    periods: [{ start_date: "2026-11-01", end_date: "2026-11-12", end_unknown: 0 }]
+  });
+  await rejects(api(request, env, new URL("https://duoplan.test/api/cycle/period")),
+    (error) => isHttpError(error, 409, "PERIOD_OVERLAP"));
+  ok(writes.some((write) => write.sql.includes("INSERT INTO cycle_periods") && write.sql.includes("NOT EXISTS")), "запись должна быть условной и атомарной");
 });
 
 // 5. Privacy: share settings are ignored for non‑female users (already blocked by gender gate).

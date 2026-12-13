@@ -51,9 +51,6 @@ TABLES = {
     "places": (
         "id, pair_id, created_by, title, note, url, visited, visited_at, visited_by, created_at"
     ),
-    "trips": (
-        "id, pair_id, created_by, title, note, visited, visited_at, visited_by, created_at, saving_id"
-    ),
     "goals": "id, pair_id, created_by, title, is_private, created_at",
     "goal_items": "id, goal_id, pair_id, created_by, title, done, done_at, done_by, created_at",
     "movies": (
@@ -68,6 +65,10 @@ TABLES = {
     "movie_ratings": "movie_id, tg_id, rating, created_at, updated_at",
     "savings": "id, pair_id, created_by, kind, title, target, collected, created_at",
     "savings_deposits": "id, saving_id, tg_id, amount, created_at",
+    # Поездки ссылаются на копилки: родитель должен восстановиться раньше.
+    "trips": (
+        "id, pair_id, created_by, title, note, visited, visited_at, visited_by, created_at, saving_id"
+    ),
     "daily_rolls": "pair_id, day, daily_value",
     "daily_completions": "pair_id, tg_id, day, completed_at",
     # Коды закрытых пространств: без них вход по старому коду даст 404 вместо 410.

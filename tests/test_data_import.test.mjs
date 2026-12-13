@@ -61,6 +61,12 @@ const buildApi = new Function(
     extractBraced("function showYearsValue"),
     extractBraced("function validateAsciiArt"),
     extractBraced("function wishUrl"),
+    extractLine("const CONTACT_MAX_PHONES"),
+    extractBraced("function contactNormalizePhone"),
+    extractBraced("function contactPhonesFromInput"),
+    extractBraced("function contactNameKey"),
+    extractBraced("function contactNameConflict"),
+    extractBraced("function contactNewId"),
     extractBraced("function validTimeZone"),
     extractBraced("function localDay"),
     extractLine("const MOVIE_GROUP_TYPES = "),
@@ -86,18 +92,41 @@ const buildApi = new Function(
 
 // Мок D1: INSERT-ы собираются в queries для проверки биндов; changesFor
 // позволяет сымитировать уникальный индекс (changes: 0 — дубль).
-function makeApiEnv({ pair, body, tgId = 777, gender = "male", changesFor = () => 1, medLookup = null }) {
+function makeApiEnv({ pair, body, tgId = 777, gender = "male", changesFor = () => 1, medLookup = null, medLookups = null, contactRows = [], batchError = null }) {
   const queries = [];
+  const counters = { batches: 0, runs: 0 };
   let rowId = 1000;
   const db = {
+    // B14: импорт фиксируется одним batch. Мок сохраняет те же SQL/аргументы
+    // в queries и возвращает changes по тем же правилам, что и run().
+    async batch(statements = []) {
+      counters.batches += 1;
+      if (batchError) throw new Error(batchError);
+      return statements.map((statement) => {
+        const sql = statement._sql;
+        const args = statement._args;
+        return { meta: { changes: changesFor(sql, args), last_row_id: ++rowId } };
+      });
+    },
     prepare(sql) {
       return {
+        first: async () => (sql.includes("MAX(id)") ? { max: 1000 } : null),
         bind(...args) {
           queries.push({ sql, args });
           return {
-            run: async () => ({ meta: { changes: changesFor(sql, args), last_row_id: ++rowId } }),
-            all: async () => ({ results: [] }),
-            first: async () => (sql.includes("FROM cycle_meds WHERE tg_id=? AND name=?") ? medLookup : null)
+            _sql: sql,
+            _args: args,
+            run: async () => {
+              counters.runs += 1;
+              return { meta: { changes: changesFor(sql, args), last_row_id: ++rowId } };
+            },
+            all: async () => ({
+              results: sql.includes("FROM contacts WHERE pair_id=? AND owner_id=?") ? contactRows
+                : sql.includes("FROM cycle_meds WHERE tg_id=? AND name=?") ? (medLookups || (medLookup ? [medLookup] : []))
+                : []
+            }),
+            first: async () => (sql.includes("MAX(id)") ? { max: 1000 }
+              : sql.includes("FROM cycle_meds WHERE tg_id=? AND name=?") ? medLookup : null)
           };
         }
       };
@@ -116,7 +145,7 @@ function makeApiEnv({ pair, body, tgId = 777, gender = "male", changesFor = () =
     async () => pair,
     async () => []
   );
-  return { api, env: { DB: db }, queries, request };
+  return { api, env: { DB: db }, queries, request, counters };
 }
 
 const callImport = (env0) => env0.api(env0.request, env0.env, new URL("https://duoplan.test/api/data/import"));
@@ -244,6 +273,49 @@ test("импорт кино с точкой просмотра; дубль по 
   deepStrictEqual(response.data, { ok: true, counts: {}, skipped: { movies: 1 } });
 });
 
+test("контактный импорт отвергает больше трёх телефонов", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: { contacts: [{ name: "Маша", phones: "+7 900 000-00-00, +7 911 111-11-11, +7 922 222-22-22, +7 933 333-33-33" }] } }
+  });
+  await rejects(callImport(env0), (error) => error.code === "INVALID_ROW");
+  equal(insertsFor(env0, "contacts").length, 0);
+});
+
+test("контактный импорт отвергает неполный номер", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: { contacts: [{ name: "Маша", phones: "+7 900 000-00" }] } }
+  });
+  await rejects(callImport(env0), (error) => error.code === "INVALID_ROW");
+  equal(insertsFor(env0, "contacts").length, 0);
+});
+
+test("контактный импорт схлопывает повторы после нормализации", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: { contacts: [{ name: "Маша", phones: "89151234567, +7 915 123 45 67" }] } }
+  });
+  await callImport(env0);
+  const phoneInserts = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO contact_phones"));
+  equal(phoneInserts.length, 1);
+  equal(phoneInserts[0].args[1], "+7 915 123 45 67");
+});
+
+test("контактный импорт отвергает запрещённые дубли имён в файле и базе", async () => {
+  for (const [contacts, contactRows] of [
+    [[{ name: "Маша", phones: "+7 915 123 45 67" }, { name: "маша", phones: "+7 916 123 45 67" }], []],
+    [[{ name: "Маша", phones: "+7 915 123 45 67" }], [{ name: "маша", comment: null }]]
+  ]) {
+    const env0 = makeApiEnv({
+      pair: { id: 3, timezone: "Europe/Moscow" },
+      body: { sections: { contacts } }, contactRows
+    });
+    await rejects(callImport(env0), (error) => error.code === "INVALID_ROW");
+    equal(insertsFor(env0, "contacts").length, 0);
+  }
+});
+
 test("контакты: телефоны разбираются в contact_phones по порядку", async () => {
   const env0 = makeApiEnv({
     pair: { id: 3, timezone: "Europe/Moscow" },
@@ -252,7 +324,7 @@ test("контакты: телефоны разбираются в contact_phone
   await callImport(env0);
   const phoneInserts = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO contact_phones"));
   equal(phoneInserts.length, 2, "телефоны не разобраны");
-  deepStrictEqual(phoneInserts.map((q) => [q.args[1], q.args[2]]), [["+7 900 000-00-00", 0], ["+7 911 111-11-11", 1]], "порядок телефонов и sort");
+  deepStrictEqual(phoneInserts.map((q) => [q.args[1], q.args[2]]), [["+7 900 000 00 00", 0], ["+7 911 111 11 11", 1]], "порядок телефонов и sort");
 });
 
 test("битая строка отменяет импорт целиком: валидация до первой вставки", async () => {
@@ -294,6 +366,57 @@ test("Фло — только владелица: мужчина получае�
   equal(env0.queries.length, 0);
 });
 
+test("Фло: одинаковые названия связываются по med_key", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: { cycle: [
+      { kind: "med", med_key: "41", start_date: "2026-09-01", name: "Магний", created_at: 5 },
+      { kind: "med", med_key: "42", start_date: "2026-10-01", name: "Магний", created_at: 6 },
+      { kind: "med_log", med_key: "41", date: "2026-09-02", med_name: "Магний", status: "taken", created_at: 7 },
+      { kind: "med_log", med_key: "42", date: "2026-10-02", med_name: "Магний", status: "skipped", created_at: 8 }
+    ] } }
+  });
+  await callImport(env0);
+  const logs = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
+  deepStrictEqual(logs.map((q) => q.args[0]), [1001, 1002]);
+});
+
+test("Фло: старый файл с неоднозначным названием курса пропускает мед-лог", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: { cycle: [{ kind: "med_log", date: "2026-10-02", med_name: "Магний", status: "taken" }] } },
+    medLookups: [{ id: 4 }, { id: 5 }]
+  });
+  const response = await callImport(env0);
+  equal(env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO cycle_med_logs")).length, 0);
+  deepStrictEqual(response.data.skipped, { cycle: 1 });
+});
+
+test("Фло: повтор med_key отклоняется до любой вставки", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: { cycle: [
+      { kind: "med", med_key: "source-1", start_date: "2026-09-01", name: "Магний" },
+      { kind: "med", med_key: "source-1", start_date: "2026-10-01", name: "Магний" }
+    ] } }
+  });
+  await rejects(callImport(env0), (error) => error.code === "INVALID_ROW");
+  equal(env0.queries.filter((query) => query.sql.includes("INSERT")).length, 0);
+});
+
+test("Фло: мед-лог до курса в массиве связывается после разрешения ключей", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: { cycle: [
+      { kind: "med_log", med_key: "course-A", date: "2026-10-02", med_name: "Магний", status: "taken" },
+      { kind: "med", med_key: "course-A", start_date: "2026-10-01", name: "Магний" }
+    ] } }
+  });
+  await callImport(env0);
+  const log = env0.queries.find((query) => query.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
+  equal(log.args[0], 1001);
+});
+
 test("Фло: мед-лог ссылается на препарат из той же поставки", async () => {
   const env0 = makeApiEnv({
     pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
@@ -305,7 +428,7 @@ test("Фло: мед-лог ссылается на препарат из той
   const response = await callImport(env0);
   const medInsert = insertsFor(env0, "cycle_meds")[0];
   ok(medInsert, "препарат Фло не вставлен");
-  deepStrictEqual(medInsert.args.slice(0, 3), [777, "Эстроген", "2 мг"], "доза должна восстанавливаться отдельным полем");
+  deepStrictEqual(medInsert.args.slice(1, 4), [777, "Эстроген", "2 мг"], "доза должна восстанавливаться отдельным полем");
   const logInsert = env0.queries.find((q) => q.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
   ok(logInsert, "мед-лог не вставлен");
   equal(logInsert.args[0], 1001, "med_id не ссылается на препарат из поставки");
@@ -339,4 +462,38 @@ test("Фло: дубль дня дневника по UNIQUE(tg_id,date) — в 
 
 test("SOLO-доступ: импорт разрешён без партнёра", () => {
   ok(source.includes('"/api/data/import"'), "импорт не добавлен в SOLO_ALLOWED_PATHS");
+});
+
+// B14: весь импорт — одна транзакция D1. Ни один неуспешный statement не
+// должен оставлять ранее вставленные секции; клиент видит общую ошибку.
+test("B14: зависимые секции фиксируются одним batch без отдельных run()", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
+    body: { sections: {
+      plans: [{ title: "План", day: "2027-01-01", created_at: 1 }],
+      contacts: [{ name: "Маша", phones: "+7 900 000-00-00" }],
+      cycle: [
+        { kind: "med", med_key: "m1", name: "Магний", start_date: "2026-10-01", created_at: 2 },
+        { kind: "med_log", med_key: "m1", med_name: "Магний", date: "2026-10-02", status: "taken", created_at: 3 }
+      ]
+    } }
+  });
+  const response = await callImport(env0);
+  equal(env0.counters.batches, 1, "импорт должен быть одним batch");
+  equal(env0.counters.runs, 0, "не должно быть отдельного .run() на каждую строку");
+  deepStrictEqual(response.data.counts, { plans: 1, contacts: 1, cycle: 2 });
+});
+
+test("B14: ошибка последнего statement отменяет весь импорт", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: {
+      plans: [{ title: "План", day: "2027-01-01", created_at: 1 }],
+      contacts: [{ name: "Маша", phones: "+7 900 000-00-00" }]
+    } },
+    batchError: "SQLITE_CONSTRAINT"
+  });
+  await rejects(callImport(env0), (error) => error.message === "SQLITE_CONSTRAINT");
+  equal(env0.counters.batches, 1, "все записи должны идти в одной транзакции");
+  equal(env0.counters.runs, 0, "отдельные .run() не участвуют в импорте");
 });
