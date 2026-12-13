@@ -381,3 +381,17 @@ test("личная дата остаётся под спойлером, годы
   ok(text.includes("<tg-spoiler>Тайна</tg-spoiler> · 7 лет"), text);
   equal(text.includes("Тайна ·"), false);
 });
+
+// Аудит 2026-12-13, B3: окно ежегодного повтора задано одинаково на трёх
+// поверхностях. Python искал наступление в цикле из 9 лет, worker и клиент —
+// из 10 (RECURRENCE_YEARS), то есть политика расходилась.
+test("B3: окно повтора одинаково в worker, клиенте и Python", () => {
+  ok(worker.includes("const RECURRENCE_YEARS = 10;"), "worker: окно повтора не 10 лет");
+  ok(app.includes("const RECURRENCE_YEARS = 10;"), "клиент: окно повтора не 10 лет");
+  const services = readFileSync(join(root, "duoplan", "services.py"), "utf8");
+  const start = services.indexOf("def next_date_occurrence");
+  ok(start > 0, "не найдена next_date_occurrence в duoplan/services.py");
+  const body = services.slice(start, services.indexOf("def sort_task_rows", start));
+  ok(body.includes("for offset in range(10):"), "Python: окно повтора не 10 лет");
+  ok(!body.includes("in range(9)"), "Python: остался старый цикл из 9 лет");
+});

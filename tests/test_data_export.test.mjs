@@ -42,6 +42,8 @@ function extractLine(prefix) {
 const loadMappers = new Function(
   [
     extractLine("const clean = "),
+    extractLine("const MOVIE_GROUP_TYPES = "),
+    extractBraced("function movieGroupType"),
     extractBraced("function exportMemoryRow"),
     extractBraced("function exportDateRow"),
     extractBraced("const EXPORT_ROW_MAPPERS = {"),
@@ -111,7 +113,7 @@ test("exportSections: составы валидируются по ключу и
     undefined,                        // sections нет вовсе
     {},                               // пустой выбор
     { plans: "open" },                // недопустимый состав
-    { savings: "all" },               // неизвестный раздел
+    { notes: "all" },                 // неизвестный раздел
     { plans: "all", dates: "open" }   // недопустимый состав второй секции
   ]) {
     throws(() => exportSections({ sections: bad }), `должен отбросить ${JSON.stringify(bad)}`);
@@ -138,6 +140,10 @@ const buildApi = new Function(
     extractBraced("function optionalTime"),
     extractBraced("function validTimeZone"),
     extractBraced("function localDay"),
+    extractLine("const MOVIE_GROUP_TYPES = "),
+    extractLine("const MOVIE_GROUP_TITLE_MAX = "),
+    extractLine("const MOVIE_GROUP_MAX_ITEMS = "),
+    extractBraced("function movieGroupType"),
     extractBraced("const EXPORT_SECTIONS = {"),
     extractBraced("const EXPORT_LABELS = {"),
     extractBraced("const EXPORT_SQL = {"),
@@ -146,7 +152,7 @@ const buildApi = new Function(
     extractBraced("function exportMemoryRow"),
     extractBraced("function exportDateRow"),
     extractBraced("const EXPORT_ROW_MAPPERS = {"),
-    extractLine("const EXPORT_FILE_SCHEMA = 1"),
+    extractLine("const EXPORT_FILE_SCHEMA = "),
     extractBraced("function buildExportEnvelope"),
     extractBraced("function ownerIds"),
     extractBraced("async function api"),
@@ -156,6 +162,9 @@ const buildApi = new Function(
 
 function resultsFor(sql, rows) {
   if (sql.includes("FROM tasks")) return rows.tasks || [];
+  // Проверка групп — до movies: SQL групп содержит movie_group_items,
+  // и общий матч по movies мог бы перехватить не тот запрос.
+  if (sql.includes("FROM movie_groups g")) return rows.movieGroups || [];
   if (sql.includes("FROM movies")) return rows.movies || [];
   if (sql.includes("kind='birthday'")) return rows.birthdays || [];
   if (sql.includes("FROM dates")) return rows.dates || [];
@@ -163,6 +172,8 @@ function resultsFor(sql, rows) {
   if (sql.includes("FROM memories")) return rows.memories || [];
   if (sql.includes("FROM quotes")) return rows.quotes || [];
   if (sql.includes("FROM wishes")) return rows.wishes || [];
+  if (sql.includes("FROM savings_deposits")) return rows.savingDeposits || [];
+  if (sql.includes("FROM savings")) return rows.savings || [];
   if (sql.includes("FROM health_meds")) return rows.health || [];
   return [];
 }
@@ -229,12 +240,17 @@ test("маршрут: фильтры приватности по состава�
   const moviesQuery = env0.queries.find((q) => q.sql.includes("FROM movies"));
   ok(moviesQuery.sql.includes("m.watched=0"), "кино — только не просмотренные");
   deepStrictEqual(moviesQuery.args, [3], "у кино нет бинда пользователя");
-  for (const [table, filter] of [["places", "p.created_by=?"], ["memories", "m.author_id=?"], ["quotes", "q.author_id=?"], ["wishes", "w.owner_id=?"]]) {
+  for (const [table, filter] of [["places", "p.created_by=?"], ["memories", "m.author_id=?"], ["quotes", "q.author_id=?"]]) {
     const q = env0.queries.find((x) => x.sql.includes(`FROM ${table}`));
     ok(q && q.sql.includes(filter), `${table}: фильтр «мои»`);
     deepStrictEqual(q.args, [3, 777], `${table}: бинды пары и пользователя`);
   }
-  ok(env0.queries.find((q) => q.sql.includes("FROM wishes")).sql.includes("w.done=0"), "желания — только не подаренные");
+  // PD-WISHES-001: у желаний своя модель приватности — фильтр владельца есть
+  // в обоих составах, поэтому бинды всегда пара + пользователь.
+  const wishesQuery = env0.queries.find((q) => q.sql.includes("FROM wishes"));
+  ok(wishesQuery.sql.includes("w.owner_id=?"), "желания «мои»: фильтр владельца");
+  deepStrictEqual(wishesQuery.args, [3, 777], "желания: бинды пары и пользователя");
+  ok(wishesQuery.sql.includes("w.done=0"), "желания — только не подаренные");
 
   // Один sendDocument с файлом «Экспорт.json» — машиночитаемый конверт.
   equal(env0.uploads.length, 1);
@@ -248,7 +264,7 @@ test("маршрут: фильтры приватности по состава�
   // Специальная валидация файла: импорт отличает файл DuoPlan по шапке.
   equal(envelope.app, "duoplan");
   equal(envelope.kind, "duoplan-export");
-  equal(envelope.schema, 1);
+  equal(envelope.schema, 2);
   equal(envelope.version, APP_VERSION);
   ok(Number.isInteger(envelope.exported_at) && envelope.exported_at > 0, "нет времени выгрузки");
   // Пустые секции в файл не попадают.
@@ -277,11 +293,17 @@ test("маршрут: состав «all» общих коллекций — о�
 
   // Регрессия H1: в составе «all» у общих коллекций в SQL один плейсхолдер —
   // лишний бинд с tg_id ронял запрос (SQLITE_RANGE).
-  for (const table of ["places", "memories", "quotes", "wishes"]) {
+  for (const table of ["places", "memories", "quotes"]) {
     const q = env0.queries.find((x) => x.sql.includes(`FROM ${table}`));
     deepStrictEqual(q.args, [9], `${table}: состав «all» — только бинд пары`);
-    ok(!q.sql.includes("created_by=?") && !q.sql.includes("author_id=?") && !q.sql.includes("owner_id=?"), `${table}: без фильтра автора`);
+    ok(!q.sql.includes("created_by=?") && !q.sql.includes("author_id=?"), `${table}: без фильтра автора`);
   }
+  // PD-WISHES-001: у желаний видимость обязательна в обоих составах —
+  // иначе в файл попадало личное желание партнёра.
+  const wishesAll = env0.queries.find((x) => x.sql.includes("FROM wishes"));
+  deepStrictEqual(wishesAll.args, [9, 777], "желания «all»: нужен бинд пользователя");
+  ok(wishesAll.sql.includes("(w.is_private=0 OR w.owner_id=?)"), "желания «all» без фильтра приватности");
+  ok(wishesAll.sql.includes("w.is_private") && wishesAll.sql.includes("w.shared_at"), "экспорт теряет приватность и время шеринга");
   equal(env0.queries.find((x) => x.sql.includes("kind='birthday'")).args.length, 2, "дни рождения: фильтр видимости в обоих составах");
 
   // Секция дней рождения попадает в конверт (регрессия H1: раньше TypeError).
@@ -296,7 +318,7 @@ test("уточнение к желанию попадает в SQL и в фай�
     pair: { id: 9, timezone: "Europe/Moscow" },
     body: { sections: { wishes: "all" } },
     rows: {
-      wishes: [{ id: 40, body: "Плед", url: null, comment: "Серый, 150×200", created_at: 5, author: "Аня" }]
+      wishes: [{ id: 40, body: "Плед", url: null, comment: "Серый, 150×200", is_private: 0, shared_at: 1790000000, created_at: 5, author: "Аня" }]
     }
   });
   const response = await env0.api(env0.request, env0.env, new URL("https://duoplan.test/api/data/export"));
@@ -305,7 +327,21 @@ test("уточнение к желанию попадает в SQL и в фай�
   const envelope = JSON.parse(await env0.uploads[0].form.get("document").text());
   equal(envelope.sections.wishes[0].body, "Плед");
   equal(envelope.sections.wishes[0].comment, "Серый, 150×200");
+  equal(envelope.sections.wishes[0].shared_at, 1790000000, "время шеринга потеряно");
   equal(response.data.counts.wishes, 1);
+});
+
+test("PD-WISHES-001: приватность и shared_at желания едут в файл как есть", () => {
+  const secret = EXPORT_ROW_MAPPERS.wishes({ id: 1, body: "Сюрприз", is_private: 1, shared_at: null, created_at: 5, author: "Аня" });
+  equal(secret.is_private, true, "личное желание помечено общим");
+  equal(secret.shared_at, null, "у личного желания не должно быть времени шеринга");
+  const shared = EXPORT_ROW_MAPPERS.wishes({ id: 2, body: "Плед", is_private: 0, shared_at: 1790000000, created_at: 6, author: "Аня" });
+  equal(shared.is_private, false);
+  equal(shared.shared_at, 1790000000);
+  // Общее желание, созданное сразу общим, может не иметь shared_at —
+  // подставлять created_at нельзя, это разные моменты.
+  const legacy = EXPORT_ROW_MAPPERS.wishes({ id: 3, body: "Кружка", is_private: 0, shared_at: null, created_at: 7, author: "Аня" });
+  equal(legacy.shared_at, null);
 });
 
 test("маршрут без выбранных секций — 400 и без запросов к базе", async () => {
@@ -319,7 +355,7 @@ test("маршрут без выбранных секций — 400 и без з
 
 test("конверт: пустые секции не попадают в файл, шапка валидации на месте", () => {
   const build = new Function([
-    extractLine("const EXPORT_FILE_SCHEMA = 1"),
+    extractLine("const EXPORT_FILE_SCHEMA = "),
     extractBraced("const EXPORT_LABELS = {"),
     extractBraced("function buildExportEnvelope"),
     "return buildExportEnvelope;"
@@ -327,7 +363,7 @@ test("конверт: пустые секции не попадают в фай�
   const envelope = build("2026.11.20.119", { plans: [{ id: 1 }], places: [], memories: [{ id: 2 }] });
   equal(envelope.app, "duoplan");
   equal(envelope.kind, "duoplan-export");
-  equal(envelope.schema, 1);
+  equal(envelope.schema, 2);
   equal(envelope.version, "2026.11.20.119");
   ok(Number.isInteger(envelope.exported_at));
   deepStrictEqual(Object.keys(envelope.sections), ["plans", "memories"], "пустые секции должны пропускаться");
@@ -381,6 +417,18 @@ test("клиент: кнопка «Импортировать» в карте э
   ok(exportCard.includes('data-action="import-data"'), "нет кнопки импорта");
   ok(exportCard.includes(">Импортировать</button>"), "нет подписи кнопки импорта");
   ok(exportCard.includes(">Экспортировать</button>"), "кнопка экспорта пропала");
+});
+
+test("клиент: диалог экспорта предлагает группы кино и копилки", () => {
+  const dialog = appJs.slice(
+    appJs.indexOf('action === "export-data"'),
+    appJs.indexOf('action === "import-data"')
+  );
+  ok(dialog.includes('name="movie_groups"'), "нет выбора групп кино");
+  ok(dialog.includes('name="savings"'), "нет выбора копилок");
+  ok(dialog.includes('"movie_groups"') && dialog.includes('"savings"'), "ключи новых секций не читаются из формы");
+  const savingsSelect = dialog.slice(dialog.indexOf('name="savings"'), dialog.indexOf("</select>", dialog.indexOf('name="savings"')));
+  ok(savingsSelect.includes('value="mine"'), "у копилок нет состава «только мои»");
 });
 
 test("клиент: чужой JSON отсеивается до диалога импорта", () => {

@@ -21,7 +21,7 @@ function dailyAction(pairId, day) {
   return DAILY_ACTIONS[seed % DAILY_ACTIONS.length];
 }
 
-const APP_VERSION = "2026.11.25.140";
+const APP_VERSION = "2026.12.13.141";
 // Версия схемы D1 — дата последнего изменения структуры таблиц, формат YYYY.MM.DD
 // (суффикс .N — вторая и дальнейшие смены схемы за тот же день: строка обязана
 // отличаться от уже записанной в app_meta, иначе ensureSchema пропустит ALTER'ы
@@ -29,7 +29,7 @@ const APP_VERSION = "2026.11.25.140";
 // Она не может опережать текущую дату: записанная «на будущее» версия совпадёт
 // с проверкой в ensureSchema() раньше, чем схема реально изменится, и следующая
 // миграция с той же датой будет молча пропущена. На релизе обе версии совпадают.
-const DB_SCHEMA_VERSION = "2026.11.25.140";
+const DB_SCHEMA_VERSION = "2026.12.13.141";
 // Версия схемы, в которой впервые появился бэкфилл категорий шеринга Фло
 // (migrations/0042). Базы с уже записанной версией не младше неё прогоняли
 // backfill раньше — повторять UPDATE нельзя: он затирает выбор категорий
@@ -1941,7 +1941,11 @@ async function state(env, userId) {
     tasks: sortByTaskDeadline(tasks.results || [], pair.timezone).slice(0, STATE_ACTIVE_LIMIT),
     completedTasks: completedTasks.results,
     dates: sortedDates,
-    birthdays: sortDateRows(birthdays.results || [], pair.timezone),
+    // PD-DATES-001: дни рождения — активный набор, как dates: первые
+    // STATE_ACTIVE_LIMIT в state, продолжение — страницами архива с того же
+    // смещения. Раньше state отдавал все дни рождения, и кнопка «Показать
+    // ещё» появлялась при 10 записях, хотя архив начинал с 200-й.
+    birthdays: sortDateRows(birthdays.results || [], pair.timezone).slice(0, STATE_ACTIVE_LIMIT),
     memories: memories.results,
     wishes: wishes.results,
     completedWishes: completedWishes.results,
@@ -3919,6 +3923,54 @@ async function api(request, env, url, ctx = null) {
   // машиночитаемый конверт с выбранными разделами, его же читает импорт
   // (buildExportEnvelope). Личные даты партнёра не включаются — фильтры
   // как в UI.
+  //
+  // Вспомогательные сборщики секций, которым мало одной строки SQL.
+  // История взносов одной пачкой: Map(saving_id → [взносы]). Отдельный
+  // запрос на каждую копилку дал бы N+1 при десятках копилок. D1 разрешает
+  // не больше 100 bound-параметров на запрос, поэтому id идут порциями.
+  async function savingDepositsById(ids) {
+    const map = new Map();
+    const savingIds = ids.filter((id) => Number.isInteger(id) && id > 0);
+    for (let start = 0; start < savingIds.length; start += 90) {
+      const chunk = savingIds.slice(start, start + 90);
+      const rows = (await env.DB.prepare(`SELECT d.saving_id,d.tg_id,d.amount,d.created_at,u.display_name AS author
+        FROM savings_deposits d LEFT JOIN users u ON u.tg_id=d.tg_id
+        WHERE d.saving_id IN (${chunk.map(() => "?").join(",")})
+        ORDER BY d.created_at ASC, d.id ASC`).bind(...chunk).all()).results || [];
+      for (const row of rows) {
+        const key = Number(row.saving_id);
+        const list = map.get(key) || [];
+        list.push({
+          amount: Number(row.amount) || 0,
+          tg_id: Number(row.tg_id) || null,
+          author: clean(row.author) || "Партнёр",
+          created_at: row.created_at
+        });
+        map.set(key, list);
+      }
+    }
+    return map;
+  }
+  // Строки «группы кино» (одна на часть) собираются в группы с массивом
+  // items в сохранённом порядке: импорту нужен состав, а не плоский список.
+  function groupMovieRows(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+      let group = groups.get(row.group_id);
+      if (!group) {
+        group = {
+          id: row.group_id,
+          title: row.title,
+          group_type: row.group_type,
+          created_at: row.group_created_at,
+          items: []
+        };
+        groups.set(row.group_id, group);
+      }
+      group.items.push(row.movie);
+    }
+    return [...groups.values()];
+  }
   async function exportData() {
     await rateLimit(env, `export:${user.tg_id}`, 5, 3600);
     const sections = exportSections(body);
@@ -3929,12 +3981,41 @@ async function api(request, env, url, ctx = null) {
     const counts = {};
     const payload = {};
     for (const [key, scope] of Object.entries(sections)) {
+      // Копилки и группы кино собираются из нескольких строк (или требуют
+      // доп. запроса), поэтому обрабатываются отдельно от общего цикла.
+      if (key === "savings") {
+        const rows = (await env.DB.prepare(EXPORT_SQL.savings(scope))
+          .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
+        const deposits = await savingDepositsById(rows.map((row) => Number(row.id)));
+        payload[key] = rows.map((row) => ({
+          ...EXPORT_ROW_MAPPERS.savings(row),
+          deposits: deposits.get(Number(row.id)) || []
+        }));
+        counts[key] = payload[key].length;
+        continue;
+      }
+      if (key === "movie_groups") {
+        const rows = (await env.DB.prepare(EXPORT_SQL.movie_groups())
+          .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
+        payload[key] = groupMovieRows(rows.map(EXPORT_ROW_MAPPERS.movie_groups));
+        counts[key] = payload[key].length;
+        continue;
+      }
       const rows = (await env.DB.prepare(EXPORT_SQL[key](scope))
         .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
       payload[key] = rows.map(EXPORT_ROW_MAPPERS[key]);
       counts[key] = rows.length;
     }
     const summary = Object.entries(counts).map(([key, n]) => `${EXPORT_LABELS[key]}: ${n}`).join(", ");
+    // PD-EXPORT-001: связь поездки с копилкой восстанавливается только вместе
+    // с копилкой из этого же файла. Если выбранный состав её не включает
+    // (раздел «Копилки» не выбран или копилка вне состава), честно считаем
+    // такие поездки — клиент покажет предупреждение, а не молчаливую потерю.
+    const warnings = [];
+    const exportedSavingKeys = new Set((payload.savings || []).map((row) => row.key));
+    const unlinkedTrips = (payload.trips || [])
+      .filter((trip) => trip.saving_key && !exportedSavingKeys.has(trip.saving_key)).length;
+    if (unlinkedTrips) warnings.push({ code: "TRIPS_SAVINGS_UNLINKED", count: unlinkedTrips });
     const form = new FormData();
     form.append("chat_id", String(user.tg_id));
     form.append("caption", `Экспорт данных — ${summary}.`);
@@ -3946,7 +4027,7 @@ async function api(request, env, url, ctx = null) {
       console.error("data export failed", error);
       throw new HttpError(502, "Telegram не принял файл «Экспорт». Попробуйте позже.", "EXPORT_FAILED");
     }
-    return json({ ok: true, counts });
+    return json(warnings.length ? { ok: true, counts, warnings } : { ok: true, counts });
   }
   // Импорт данных: читает JSON-конверт экспорта (buildExportEnvelope),
   // валидирует каждую строку и вставляет выбранные пользователем секции.
@@ -4091,6 +4172,82 @@ async function api(request, env, url, ctx = null) {
         });
       }
     }
+    if (requested.movie_groups) {
+      rowLimit(requested.movie_groups);
+      for (const row of requested.movie_groups) {
+        const title = rowText(row, "title", { label: "Название группы", max: MOVIE_GROUP_TITLE_MAX, required: true });
+        const groupType = rowOneOf(row, "group_type", [...MOVIE_GROUP_TYPES], { label: "Тип группы" }) || "collection";
+        // Идентификатор группы — UUID из файла: он не локальный числовой id,
+        // поэтому переносится как есть, а повторный импорт того же файла
+        // не создаёт вторую стопку.
+        const groupId = rowText(row, "id", { label: "Идентификатор группы", max: 64 });
+        if (groupId && !MOVIE_GROUP_ID_RE.test(groupId)) {
+          throw new HttpError(400, "Файл повреждён: «Идентификатор группы»", "INVALID_ROW");
+        }
+        const parts = Array.isArray(row?.items) ? row.items : [];
+        if (parts.length < 2 || parts.length > MOVIE_GROUP_MAX_ITEMS) {
+          throw new HttpError(400, `Файл повреждён: в группе должно быть от 2 до ${MOVIE_GROUP_MAX_ITEMS} частей`, "INVALID_ROW");
+        }
+        const seenImdbIds = new Set();
+        const movies = parts.map((part) => {
+          const imdbId = rowText(part, "imdb_id", { label: "ID фильма", max: 32, required: true });
+          if (!/^tt\d+$/.test(imdbId)) throw new HttpError(400, "Файл повреждён: некорректный ID фильма", "INVALID_ROW");
+          // PD-EXPORT-001: в группе не может быть одной и той же части дважды
+          // (UNIQUE(movie_id)). Повтор ловим до любых INSERT: иначе после
+          // INSERT OR IGNORE осталась бы стопка из одной части.
+          if (seenImdbIds.has(imdbId)) {
+            throw new HttpError(400, "Файл повреждён: в группе повторяется один и тот же фильм", "INVALID_ROW");
+          }
+          seenImdbIds.add(imdbId);
+          // PD-MOVIES-001: просмотренная часть группы не входит в секцию
+          // «кино» (там только watched=0) — состояние едет с группой.
+          const watched = rowBool(part, "watched");
+          return {
+            imdbId,
+            title: rowText(part, "title", { label: "Название фильма", max: 200, required: true }) || "Без названия",
+            year: rowInt(part, "year", { label: "Год фильма", min: 1880, max: new Date().getUTCFullYear() + 1 }),
+            kind: rowOneOf(part, "kind", ["movie", "series"], { label: "Тип фильма" }) || "movie",
+            rating: rowReal(part, "rating", { label: "Рейтинг", min: 0, max: 10 }),
+            ratingSource: rowOneOf(part, "rating_source", ["imdb", "tmdb"], { label: "Источник оценки" }),
+            runtime: rowInt(part, "runtime", { label: "Длительность", min: 0, max: 100000 }),
+            seasons: rowInt(part, "seasons", { label: "Сезоны", min: 0, max: 500 }),
+            episodes: rowInt(part, "episodes", { label: "Эпизоды", min: 0, max: 10000 }),
+            url: rowText(part, "url", { label: "Ссылка фильма", max: 2048 }),
+            resume: rowText(part, "resume_position", { label: "Точка просмотра", max: 60 }),
+            watched,
+            watchedAt: watched && Number(part?.watched_at) > 0 ? Number(part.watched_at) : null
+          };
+        });
+        work.push({ section: "movie_groups", kind: "movie_group", groupId, title, groupType, movies, created_at: rowStamp(row) });
+      }
+    }
+    if (requested.savings) {
+      rowLimit(requested.savings);
+      for (const row of requested.savings) {
+        const title = rowText(row, "title", { label: "Название копилки", max: 120, required: true });
+        const savingKind = rowOneOf(row, "kind", ["shared", "personal"], { label: "Тип копилки" }) || "personal";
+        const target = rowInt(row, "target", { label: "Цель копилки", min: 1, max: 1000000000 });
+        if (target === null) throw new HttpError(400, "Файл повреждён: не заполнена «Цель копилки»", "INVALID_ROW");
+        const collected = rowInt(row, "collected", { label: "Собранная сумма", min: 0, max: 1000000000 }) ?? 0;
+        const key = rowText(row, "key", { label: "Ключ копилки", max: 40 });
+        if (key && !/^saving:\d{1,15}$/.test(key)) {
+          throw new HttpError(400, "Файл повреждён: «Ключ копилки»", "INVALID_ROW");
+        }
+        const rawDeposits = Array.isArray(row?.deposits) ? row.deposits : [];
+        if (rawDeposits.length > 5000) throw new HttpError(400, "Раздел файла слишком велик", "INVALID_IMPORT");
+        const deposits = rawDeposits.map((deposit) => {
+          const amount = rowInt(deposit, "amount", { label: "Сумма взноса", min: 1, max: 1000000000 });
+          if (amount === null) throw new HttpError(400, "Файл повреждён: не заполнена «Сумма взноса»", "INVALID_ROW");
+          return {
+            amount,
+            tgId: rowInt(deposit, "tg_id", { label: "Автор взноса", min: 1, max: Number.MAX_SAFE_INTEGER }),
+            created_at: rowStamp(deposit)
+          };
+        });
+        work.push({ section: "savings", kind: "saving", title, savingKind, target, collected, key, deposits, created_at: rowStamp(row) });
+      }
+    }
+
     for (const sectionKey of ["dates", "birthdays"]) {
       if (!requested[sectionKey]) continue;
       rowLimit(requested[sectionKey]);
@@ -4121,11 +4278,20 @@ async function api(request, env, url, ctx = null) {
         const url = sectionKey === "places" ? rowText(row, "url", { label: "Ссылка места", max: 2048 }) : null;
         const visited = rowBool(row, "visited");
         const visitedAt = visited ? rowStamp({ created_at: row?.visited_at }) : null;
+        // PD-EXPORT-001: связь поездки с копилкой — только по ключу из той же
+        // поставки. Legacy-поле saving_id не читаем: локальный id чужой базы
+        // указывал бы на произвольную запись.
+        const savingKey = sectionKey === "trips" ? rowText(row, "saving_key", { label: "Ключ копилки", max: 40 }) : null;
+        if (savingKey && !/^saving:\d{1,15}$/.test(savingKey)) {
+          throw new HttpError(400, "Файл повреждён: «Ключ копилки»", "INVALID_ROW");
+        }
         work.push({
           section: sectionKey,
+          kind: sectionKey === "trips" ? "trip" : undefined,
+          savingKey,
           sql: sectionKey === "places"
             ? "INSERT INTO places(pair_id,created_by,title,note,url,visited,visited_at,visited_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)"
-            : "INSERT INTO trips(pair_id,created_by,title,note,visited,visited_at,visited_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            : "INSERT INTO trips(pair_id,created_by,title,note,visited,visited_at,visited_by,created_at,saving_id) VALUES(?,?,?,?,?,?,?,?,?)",
           binds: sectionKey === "places"
             ? [pair.id, user.tg_id, title, note, url, visited, visitedAt, visited ? user.tg_id : null, rowStamp(row)]
             : [pair.id, user.tg_id, title, note, visited, visitedAt, visited ? user.tg_id : null, rowStamp(row)]
@@ -4164,10 +4330,16 @@ async function api(request, env, url, ctx = null) {
         const text = rowText(row, "body", { label: "Желание", max: 300, required: true });
         const url = wishUrl(row?.url ?? null) || null;
         const comment = rowText(row, "comment", { label: "Уточнение желания", max: 500 });
+        // PD-WISHES-001: приватность переносится как есть. Старый файл без
+        // поля трактуется как общее желание (прежнее поведение экспорта);
+        // shared_at не выдумываем и не подменяем created_at — у общего
+        // желания он может быть NULL, у личного обязан быть NULL.
+        const isPrivate = rowBool(row, "is_private");
+        const sharedAt = isPrivate ? null : (Number(row?.shared_at) > 0 ? Number(row.shared_at) : null);
         work.push({
           section: "wishes",
-          sql: "INSERT INTO wishes(pair_id,owner_id,body,url,comment,created_at) VALUES(?,?,?,?,?,?)",
-          binds: [pair.id, user.tg_id, text, url, comment, rowStamp(row)]
+          sql: "INSERT INTO wishes(pair_id,owner_id,body,url,comment,is_private,shared_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
+          binds: [pair.id, user.tg_id, text, url, comment, isPrivate, sharedAt, rowStamp(row)]
         });
       }
     }
@@ -4305,7 +4477,120 @@ async function api(request, env, url, ctx = null) {
     const counts = {};
     const skipped = {};
     const cycleMedIds = new Map();
+    // PD-EXPORT-001: поездки, чья копилка не пришла в этой поставке —
+    // связь не восстановлена, клиент покажет это отдельно от дублей.
+    let unlinkedTrips = 0;
+    // PD-EXPORT-001: ключ копилки из файла → новый локальный id, чтобы поездка
+    // привязалась к копилке из той же поставки, а не к числу из чужой базы.
+    const savingIds = new Map();
+    const savingKinds = new Map();
+    const pairMemberIds = new Set([user.tg_id, pair.user_a, pair.user_b]
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0));
+    // Автор взноса сохраняется, только если это участник этой пары; иначе
+    // (перенос из другого пространства) — импортёр.
+    const depositAuthor = (tgId) => {
+      const id = Number(tgId);
+      return Number.isInteger(id) && pairMemberIds.has(id) ? id : Number(user.tg_id);
+    };
     for (const item of work) {
+      if (item.kind === "saving") {
+        const result = await env.DB.prepare("INSERT INTO savings(pair_id,created_by,kind,title,target,collected,created_at) VALUES(?,?,?,?,?,?,?)")
+          .bind(pair.id, user.tg_id, item.savingKind, item.title, item.target, item.collected, item.created_at).run();
+        const savingId = Number(result.meta?.last_row_id);
+        if (Number.isInteger(savingId) && savingId > 0) {
+          if (item.key) savingIds.set(item.key, savingId);
+          savingKinds.set(savingId, item.savingKind);
+          for (const deposit of item.deposits) {
+            await env.DB.prepare("INSERT INTO savings_deposits(saving_id,tg_id,amount,created_at) VALUES(?,?,?,?)")
+              .bind(savingId, depositAuthor(deposit.tgId), deposit.amount, deposit.created_at).run();
+          }
+        }
+        counts[item.section] = (counts[item.section] || 0) + 1;
+        continue;
+      }
+      if (item.kind === "trip") {
+        // Привязка — только к общей копилке из этой поставки: личную копилку
+        // партнёр не видит, и поездка с такой связью была бы невалидной.
+        const mapped = item.savingKey ? savingIds.get(item.savingKey) : null;
+        const link = mapped && savingKinds.get(Number(mapped)) === "shared" ? mapped : null;
+        // Ключ был, а копилки в поставке нет — связь не восстановится.
+        // Считаем такие поездки для предупреждения в ответе (B9).
+        if (item.savingKey && !link) unlinkedTrips += 1;
+        await env.DB.prepare(item.sql).bind(...item.binds, link).run();
+        counts[item.section] = (counts[item.section] || 0) + 1;
+        continue;
+      }
+      if (item.kind === "movie_group") {
+        const stamp = item.created_at;
+        const movieIds = [];
+        // Один фильм — одна часть группы: локальные id дедуплицируем, даже
+        // если разные входные imdb_id (ручная правка файла, гонка) сошлись
+        // на одной записи movies.
+        const seenMovieIds = new Set();
+        for (const part of item.movies) {
+          let movieId = null;
+          const found = await env.DB.prepare("SELECT id FROM movies WHERE pair_id=? AND imdb_id=?")
+            .bind(pair.id, part.imdbId).first();
+          if (found?.id) {
+            movieId = Number(found.id);
+          } else {
+            const inserted = await env.DB.prepare("INSERT OR IGNORE INTO movies(pair_id,created_by,imdb_id,title,year,kind,rating,rating_source,runtime,seasons,episodes,url,resume_position,watched,watched_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+              .bind(pair.id, user.tg_id, part.imdbId, part.title, part.year, part.kind, part.rating, part.ratingSource,
+                part.runtime, part.seasons, part.episodes, part.url, part.resume, part.watched, part.watchedAt, stamp)
+              .run();
+            if (inserted.meta?.changes > 0) {
+              movieId = Number(inserted.meta.last_row_id);
+            } else {
+              // Гонка/дубль по imdb_id — берём существующую запись.
+              const again = await env.DB.prepare("SELECT id FROM movies WHERE pair_id=? AND imdb_id=?")
+                .bind(pair.id, part.imdbId).first();
+              movieId = again?.id ? Number(again.id) : null;
+            }
+          }
+          if (!movieId || seenMovieIds.has(movieId)) continue;
+          // Один фильм — одна группа (UNIQUE(movie_id)): уже сгруппированную
+          // часть пропускаем, группа соберётся из оставшихся.
+          const grouped = await env.DB.prepare("SELECT group_id FROM movie_group_items WHERE movie_id=?")
+            .bind(movieId).first();
+          if (grouped) continue;
+          seenMovieIds.add(movieId);
+          movieIds.push(movieId);
+        }
+        // Меньше двух частей — это уже не группа: не создаём битую стопку.
+        if (movieIds.length < 2) {
+          skipped[item.section] = (skipped[item.section] || 0) + 1;
+          continue;
+        }
+        const groupId = item.groupId || crypto.randomUUID();
+        const created = await env.DB.prepare("INSERT OR IGNORE INTO movie_groups(id,pair_id,title,group_type,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+          .bind(groupId, pair.id, item.title, item.groupType, user.tg_id, stamp, stamp).run();
+        // Группа с этим id уже есть (повторный импорт того же файла) —
+        // вторую стопку не создаём и связи не дублируем.
+        if (!(created.meta?.changes > 0)) {
+          skipped[item.section] = (skipped[item.section] || 0) + 1;
+          continue;
+        }
+        for (const [index, movieId] of movieIds.entries()) {
+          await env.DB.prepare("INSERT OR IGNORE INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
+            .bind(pair.id, groupId, movieId, index, user.tg_id, stamp).run();
+        }
+        // Проверяем фактическое число связей, а не длину входного массива:
+        // если UNIQUE(movie_id) отбросил часть (гонка с партнёром), группа
+        // не должна остаться стопкой из одной части. Удаляем и её, и связи.
+        const linked = await env.DB.prepare("SELECT COUNT(*) AS n FROM movie_group_items WHERE group_id=? AND pair_id=?")
+          .bind(groupId, pair.id).first();
+        if (Number(linked?.n) < 2) {
+          await env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?")
+            .bind(groupId, pair.id).run();
+          await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?")
+            .bind(groupId, pair.id).run();
+          skipped[item.section] = (skipped[item.section] || 0) + 1;
+          continue;
+        }
+        counts[item.section] = (counts[item.section] || 0) + 1;
+        continue;
+      }
       if (item.kind === "contact") {
         const result = await env.DB.prepare(item.sql).bind(...item.binds).run();
         const contactId = result.meta?.last_row_id;
@@ -4350,7 +4635,13 @@ async function api(request, env, url, ctx = null) {
       }
       counts[item.section] = (counts[item.section] || 0) + 1;
     }
-    return json({ ok: true, counts, skipped });
+    // Форма ответа без предупреждений не меняется — старые клиенты и тесты
+    // получают те же ok/counts/skipped.
+    if (!unlinkedTrips) return json({ ok: true, counts, skipped });
+    return json({
+      ok: true, counts, skipped,
+      warnings: [{ code: "TRIPS_SAVINGS_UNLINKED", count: unlinkedTrips }]
+    });
   }
   if (request.method === "POST" && url.pathname === "/api/data/export") {
     return exportData();
@@ -5972,6 +6263,12 @@ const EXPORT_SECTIONS = {
   memories: ["all", "mine"],
   quotes: ["all", "mine"],
   wishes: ["all", "mine"],
+  // Копилки и история взносов: «all» — общие плюс свои личные, «mine» —
+  // только свои (та же видимость, что в state и архиве).
+  savings: ["all", "mine"],
+  // Группы кино: состав один — группы не бывают личными. Строка секции —
+  // группа с составом частей, поэтому секция самодостаточна для импорта.
+  movie_groups: ["all"],
   contacts: ["all", "mine"],
   // Здоровье — личный журнал препаратов (PD-HEALTH-001): remind_enabled/
   // remind_time едут в файл, чтобы импорт восстановил напоминания.
@@ -5990,6 +6287,8 @@ const EXPORT_LABELS = {
   memories: "дневник",
   quotes: "цитаты",
   wishes: "желания",
+  savings: "копилки",
+  movie_groups: "группы кино",
   contacts: "контакты",
   health: "здоровье (препараты)",
   cycle: "фло (трекер цикла)"
@@ -6002,7 +6301,10 @@ const EXPORT_SQL = {
   // в выгрузку не входят (состав «private» дополнительно сужает до личных).
   plans: (scope) => `SELECT t.id,t.title,t.day,t.time,t.monthly,t.yearly,t.is_private,t.created_at,u.display_name AS author FROM tasks t
     LEFT JOIN users u ON u.tg_id=t.created_by WHERE t.pair_id=? AND t.status='open'${scope === "private" ? " AND t.is_private=1 AND t.created_by=?" : " AND (t.is_private=0 OR t.created_by=?)"} ORDER BY COALESCE(t.day,'9999-99-99') ASC, t.id ASC`,
-  movies: () => `SELECT m.id,m.imdb_id,m.title,m.year,m.kind,m.rating,m.rating_source,m.runtime,m.seasons,m.episodes,m.url,m.resume_position,m.created_at,(SELECT ROUND(AVG(r.rating),1) FROM movie_ratings r WHERE r.movie_id=m.id) AS pair_rating,u.display_name AS author,(SELECT g.title FROM movie_group_items i JOIN movie_groups g ON g.id=i.group_id AND g.pair_id=i.pair_id WHERE i.movie_id=m.id) AS group_title FROM movies m
+  // Кино — только непросмотренные. Принадлежность к группе здесь не
+  // дублируется: структуру стопки переносит отдельная секция movie_groups
+  // (одно поле group_title без состава восстановить было нельзя).
+  movies: () => `SELECT m.id,m.imdb_id,m.title,m.year,m.kind,m.rating,m.rating_source,m.runtime,m.seasons,m.episodes,m.url,m.resume_position,m.created_at,(SELECT ROUND(AVG(r.rating),1) FROM movie_ratings r WHERE r.movie_id=m.id) AS pair_rating,u.display_name AS author FROM movies m
     LEFT JOIN users u ON u.tg_id=m.created_by WHERE m.pair_id=? AND m.watched=0 ORDER BY m.created_at ASC, m.id ASC`,
   dates: (scope) => `SELECT d.id,d.title,d.day,d.time,d.recurs,d.monthly,d.is_private,d.kind,d.show_years,d.created_at,u.display_name AS author FROM dates d
     LEFT JOIN users u ON u.tg_id=d.created_by WHERE d.pair_id=? AND d.kind='date'${scope === "private" ? " AND d.is_private=1 AND d.created_by=?" : " AND (d.is_private=0 OR d.created_by=?)"} ORDER BY d.day ASC, d.id ASC`,
@@ -6016,8 +6318,21 @@ const EXPORT_SQL = {
     LEFT JOIN users u ON u.tg_id=m.author_id WHERE m.pair_id=?${scope === "mine" ? " AND m.author_id=?" : ""} ORDER BY m.created_at ASC, m.id ASC`,
   quotes: (scope) => `SELECT q.id,q.body,q.source,q.created_at,u.display_name AS author FROM quotes q
     LEFT JOIN users u ON u.tg_id=q.author_id WHERE q.pair_id=?${scope === "mine" ? " AND q.author_id=?" : ""} ORDER BY q.created_at ASC, q.id ASC`,
-  wishes: (scope) => `SELECT w.id,w.body,w.url,w.comment,w.created_at,u.display_name AS author FROM wishes w
-    LEFT JOIN users u ON u.tg_id=w.owner_id WHERE w.pair_id=? AND w.done=0${scope === "mine" ? " AND w.owner_id=?" : ""} ORDER BY w.created_at ASC, w.id ASC`,
+  wishes: (scope) => `SELECT w.id,w.body,w.url,w.comment,w.is_private,w.shared_at,w.created_at,u.display_name AS author FROM wishes w
+    LEFT JOIN users u ON u.tg_id=w.owner_id WHERE w.pair_id=? AND w.done=0${scope === "mine" ? " AND w.owner_id=?" : " AND (w.is_private=0 OR w.owner_id=?)"} ORDER BY w.created_at ASC, w.id ASC`,
+  // Копилки — как в state/архиве: «all» видит общие и свои личные, «mine» —
+  // только свои. Взносы догружаются отдельным запросом на всю секцию.
+  savings: (scope) => `SELECT s.id,s.kind,s.title,s.target,s.collected,s.created_at,u.display_name AS author FROM savings s
+    LEFT JOIN users u ON u.tg_id=s.created_by WHERE s.pair_id=?${scope === "mine" ? " AND s.created_by=?" : " AND (s.kind='shared' OR s.created_by=?)"} ORDER BY s.created_at ASC, s.id ASC`,
+  // Группы кино: строка на часть, группировка — в exportData. Состав групп
+  // не зависит от watched: просмотренные части тоже нужны для восстановления.
+  movie_groups: () => `SELECT g.id,g.title,g.group_type,g.created_at,gi.position,
+      m.imdb_id,m.title AS movie_title,m.year,m.kind,m.watched,m.watched_at,m.rating,m.rating_source,
+      m.runtime,m.seasons,m.episodes,m.url,m.resume_position
+    FROM movie_groups g
+    JOIN movie_group_items gi ON gi.group_id=g.id AND gi.pair_id=g.pair_id
+    JOIN movies m ON m.id=gi.movie_id AND m.pair_id=g.pair_id
+    WHERE g.pair_id=? ORDER BY g.created_at ASC, g.id ASC, gi.position ASC, gi.movie_id ASC`,
   // PD-PROFILE-001: контакты — телефоны собраны в одну строку (GROUP_CONCAT
   // по sort), состав «all» видит оба списка, «mine» — только владельца.
   contacts: (scope) => `SELECT c.id,c.name,c.surname,c.comment,u.display_name AS author,
@@ -6088,19 +6403,23 @@ const EXPORT_SQL = {
     ORDER BY day ASC`
 };
 
-// Бинды каждой секции: у кино состав фиксирован (второй фильтр не нужен);
-// у общих коллекций (места/поездки/дневник/цитаты/желания) второй бинд с tg_id
-// появляется только в составе «mine» — в составе «all» в SQL один
+// Бинды каждой секции: у кино и групп кино состав фиксирован (второй фильтр
+// не нужен); у общих коллекций (места/поездки/дневник/цитаты) второй бинд с
+// tg_id появляется только в составе «mine» — в составе «all» в SQL один
 // плейсхолдер (пары), и лишний бинд роняет запрос. У планов/дат/дней
-// рождения фильтр видимости стоит в обоих составах — биндятся всегда.
+// рождения, желаний и копилок фильтр видимости стоит в обоих составах —
+// биндятся всегда.
 function exportSectionBinds(key, scope, pairId, userId) {
-  if (key === "movies") return [pairId];
+  if (key === "movies" || key === "movie_groups") return [pairId];
   // Здоровье — личные препараты запросившего: один плейсхолдер tg_id.
   if (key === "health") return [userId];
   // У Фло пять плейсхолдеров tg_id (периоды + дневник + измерения +
   // препараты + факт приёма), пары в запросе нет.
   if (key === "cycle") return [userId, userId, userId, userId, userId];
-  if (scope === "all" && !["plans", "dates", "birthdays"].includes(key)) return [pairId];
+  // PD-WISHES-001 / PD-EXPORT-001: личные желания партнёра не попадают в
+  // выгрузку ни в каком составе, поэтому фильтр владельца есть всегда.
+  if (["plans", "dates", "birthdays", "wishes", "savings"].includes(key)) return [pairId, userId];
+  if (scope === "all") return [pairId];
   return [pairId, userId];
 }
 
@@ -6177,7 +6496,6 @@ const EXPORT_ROW_MAPPERS = {
     episodes: row.episodes || null,
     url: row.url || null,
     resume_position: clean(row.resume_position) || null,
-    group_title: clean(row.group_title) || null,
     author: clean(row.author) || "Партнёр",
     created_at: row.created_at
   }),
@@ -6205,7 +6523,10 @@ const EXPORT_ROW_MAPPERS = {
     id: row.id,
     title: row.title,
     note: clean(row.note) || null,
-    saving_id: row.saving_id || null,
+    // PD-EXPORT-001: связь с копилкой едет устойчивым ключом «saving:<id>»,
+    // который импорт сопоставляет с копилкой из той же поставки. Голый
+    // локальный saving_id в другой базе указывал бы на чужую запись.
+    saving_key: row.saving_id ? `saving:${Number(row.saving_id)}` : null,
     visited: Number(row.visited) === 1,
     visited_at: row.visited_at || null,
     author: clean(row.author) || "Партнёр",
@@ -6224,8 +6545,46 @@ const EXPORT_ROW_MAPPERS = {
     body: row.body ?? "",
     url: row.url || null,
     comment: clean(row.comment) || null,
+    // PD-WISHES-001: приватность — часть записи. Без этих полей импорт делал
+    // личное желание общим (wishes.is_private DEFAULT 0).
+    is_private: Number(row.is_private) === 1,
+    shared_at: row.shared_at || null,
     author: clean(row.author) || "Партнёр",
     created_at: row.created_at
+  }),
+  // Копилка без истории взносов: deposits приклеивает exportData, чтобы
+  // не делать запрос на каждую копилку.
+  savings: (row) => ({
+    key: `saving:${Number(row.id)}`,
+    title: row.title,
+    kind: row.kind === "shared" ? "shared" : "personal",
+    target: Number(row.target) || 0,
+    collected: Number(row.collected) || 0,
+    author: clean(row.author) || "Партнёр",
+    created_at: row.created_at
+  }),
+  // Строка группы — одна часть; exportData собирает из строк группу
+  // с массивом items в ручном порядке (position).
+  movie_groups: (row) => ({
+    group_id: row.id,
+    title: clean(row.title),
+    group_type: movieGroupType(row.group_type) || "collection",
+    group_created_at: row.created_at,
+    movie: {
+      imdb_id: row.imdb_id,
+      title: clean(row.movie_title) || "",
+      year: row.year || null,
+      kind: row.kind === "series" ? "series" : "movie",
+      watched: Number(row.watched) === 1,
+      watched_at: row.watched_at || null,
+      rating: row.rating ?? null,
+      rating_source: row.rating_source || null,
+      runtime: row.runtime || null,
+      seasons: row.seasons || null,
+      episodes: row.episodes || null,
+      url: row.url || null,
+      resume_position: clean(row.resume_position) || null
+    }
   }),
   // Здоровье: напоминания — часть записи, импорт обязан их восстановить.
   health: (row) => ({
@@ -6297,8 +6656,12 @@ const EXPORT_ROW_MAPPERS = {
 // которой создан файл; строки секций — нормализованные объекты
 // EXPORT_ROW_MAPPERS со всеми настройками записей (напоминания,
 // приватность, точки просмотра).
+// schema 2 (PD-EXPORT-001): у желаний появились is_private/shared_at,
+// добавились секции «копилки» (с историей взносов) и «группы кино».
+// Импорт schema 1 остаётся совместимым: отсутствующие поля трактуются
+// как прежние значения по умолчанию.
 // ------------------------------------------------------------------
-const EXPORT_FILE_SCHEMA = 1;
+const EXPORT_FILE_SCHEMA = 2;
 
 function buildExportEnvelope(version, payload) {
   const sections = {};

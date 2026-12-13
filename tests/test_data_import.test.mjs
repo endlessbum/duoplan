@@ -63,6 +63,11 @@ const buildApi = new Function(
     extractBraced("function wishUrl"),
     extractBraced("function validTimeZone"),
     extractBraced("function localDay"),
+    extractLine("const MOVIE_GROUP_TYPES = "),
+    extractLine("const MOVIE_GROUP_TITLE_MAX = "),
+    extractLine("const MOVIE_GROUP_MAX_ITEMS = "),
+    extractLine("const MOVIE_GROUP_ID_RE = "),
+    extractBraced("function movieGroupType"),
     extractBraced("const EXPORT_SECTIONS = {"),
     extractBraced("const EXPORT_LABELS = {"),
     extractBraced("const EXPORT_SQL = {"),
@@ -71,7 +76,7 @@ const buildApi = new Function(
     extractBraced("function exportMemoryRow"),
     extractBraced("function exportDateRow"),
     extractBraced("const EXPORT_ROW_MAPPERS = {"),
-    extractLine("const EXPORT_FILE_SCHEMA = 1"),
+    extractLine("const EXPORT_FILE_SCHEMA = "),
     extractBraced("function buildExportEnvelope"),
     extractBraced("function ownerIds"),
     extractBraced("async function api"),
@@ -152,6 +157,37 @@ test("импорт здоровья: напоминания препарата �
   // tg_id — импортёр, напоминания — из файла, обновлённая метка — now()
   deepStrictEqual(inserts[0].args.slice(0, 8), [777, "Магний", "tablet", "400 мг", "2 раза в день", 1, "08:00,20:00", "2026-11-01"]);
   deepStrictEqual(response.data.counts, { health: 1 });
+});
+
+test("импорт желаний: is_private и точный shared_at сохраняются", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: { wishes: [
+      { id: 1, body: "Сюрприз", is_private: true, shared_at: null, created_at: 10 },
+      { id: 2, body: "Плед", is_private: false, shared_at: 1790000000, created_at: 11 },
+      // Старый файл без новых полей: запись считается общей, shared_at — null.
+      { id: 3, body: "Кружка", created_at: 12 }
+    ] } }
+  });
+  const response = await callImport(env0);
+  const inserts = insertsFor(env0, "wishes");
+  equal(inserts.length, 3, "желания не вставлены");
+  ok(inserts[0].sql.includes("is_private") && inserts[0].sql.includes("shared_at"), "приватность не вставляется");
+  // pair_id, owner_id, body, url, comment, is_private, shared_at, created_at
+  deepStrictEqual(inserts[0].args, [3, 777, "Сюрприз", null, null, 1, null, 10]);
+  deepStrictEqual(inserts[1].args, [3, 777, "Плед", null, null, 0, 1790000000, 11]);
+  deepStrictEqual(inserts[2].args, [3, 777, "Кружка", null, null, 0, null, 12], "legacy-файл изменил приватность");
+  deepStrictEqual(response.data.counts, { wishes: 3 });
+});
+
+test("импорт желаний: приватное желание не получает выдуманный shared_at", async () => {
+  const env0 = makeApiEnv({
+    pair: { id: 3, timezone: "Europe/Moscow" },
+    body: { sections: { wishes: [{ id: 1, body: "Секрет", is_private: true, shared_at: 1790000000, created_at: 10 }] } }
+  });
+  await callImport(env0);
+  // Время шеринга из файла противоречит флагу: у личного желания его быть не может.
+  deepStrictEqual(insertsFor(env0, "wishes")[0].args[6], null);
 });
 
 test("импорт дат: kind секции принудителен (birthdays → birthday)", async () => {
@@ -236,7 +272,7 @@ test("битая строка отменяет импорт целиком: ва
 });
 
 test("чужой ключ секции — 400, пустой файл — 400", async () => {
-  for (const body of [{ sections: { savings: [{ id: 1 }] } }, { sections: {} }]) {
+  for (const body of [{ sections: { notes: [{ id: 1 }] } }, { sections: {} }]) {
     const env0 = makeApiEnv({ pair: { id: 3, timezone: "Europe/Moscow" }, body });
     await rejects(
       callImport(env0),

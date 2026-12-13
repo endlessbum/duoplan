@@ -355,7 +355,50 @@ test("PD-DATES-001: архив дат разделён по kind и сортир
   ok(source.includes("kind='birthday'"), "нет отдельного архива дней рождения");
   const datesBlock = source.slice(source.indexOf("  dates: {"), source.indexOf("  wishes: {"));
   equal((datesBlock.match(/sort: "date"/g) || []).length, 2, "оба типа дат должны использовать sortDateRows");
-  ok(source.includes("birthdays: sortDateRows(birthdays.results || [], pair.timezone)"), "birthdays не сортируются в state");
+  ok(source.includes("birthdays: sortDateRows(birthdays.results || [], pair.timezone).slice(0, STATE_ACTIVE_LIMIT)"), "state отдаёт все дни рождения, а архив начинает с 200-й");
   ok(source.includes("const RECURRENCE_YEARS = 10;"), "нет единого annual-окна");
   ok(source.includes("length: RECURRENCE_YEARS"), "worker не использует единое окно");
+});
+
+// Аудит 2026-12-13, B1: дни рождения — активный набор с базой смещения 200,
+// но state отдавал их целиком, а клиент показывал кнопку с 10 записей.
+test("B1: дни рождения — первые 200 в state, дальше архив без пропусков и дублей", async () => {
+  const rows = Array.from({ length: STATE_ACTIVE_LIMIT + 25 }, (_, i) => ({
+    id: i + 1,
+    kind: "birthday",
+    day: `1990-${String((i % 12) + 1).padStart(2, "0")}-${String((i % 28) + 1).padStart(2, "0")}`,
+    recurs: 1
+  }));
+  const ordered = sortDateRows(rows, "UTC").map((r) => r.id);
+  const first = await archivePage({ DB: makeActiveDb(rows) }, { id: 1, timezone: "UTC" }, "birthdays", 0);
+  deepStrictEqual(first.items.map((r) => r.id), ordered.slice(STATE_ACTIVE_LIMIT, STATE_ACTIVE_LIMIT + ARCHIVE_PAGE_SIZE));
+  equal(first.hasMore, true);
+  const second = await archivePage({ DB: makeActiveDb(rows) }, { id: 1, timezone: "UTC" }, "birthdays", 1);
+  deepStrictEqual(second.items.map((r) => r.id), ordered.slice(STATE_ACTIVE_LIMIT + ARCHIVE_PAGE_SIZE));
+  equal(second.hasMore, false);
+  // state + архив покрывают весь набор ровно один раз.
+  const merged = [...ordered.slice(0, STATE_ACTIVE_LIMIT), ...first.items.map((r) => r.id), ...second.items.map((r) => r.id)];
+  equal(new Set(merged).size, rows.length, "в объединении есть дубли или пропуски");
+});
+
+// Аудит 2026-12-13, B8: личные желания догружаются после 200, а не после 10.
+test("B8: личные желания начинают архив с 200-й записи", async () => {
+  const { db } = makeMockDb(STATE_ACTIVE_LIMIT + 3);
+  const page = await archivePage({ DB: db }, { id: 1, timezone: "UTC" }, "private_wishes", 0);
+  deepStrictEqual(page.items.map((r) => r.id), [201, 202, 203]);
+  equal(page.hasMore, false);
+});
+
+// Контракт пагинации: у каждого активного набора клиентский порог кнопки
+// обязан совпадать с серверным смещением (STATE_ACTIVE_LIMIT), иначе кнопка
+// появляется раньше набора и ведёт в пустую страницу.
+test("контракт: каждый active-тип архива имеет клиентский порог 200", () => {
+  const appJs = readFileSync(join(root, "public", "app.js"), "utf8");
+  const block = source.slice(source.indexOf("const ARCHIVE_QUERIES = {"), source.indexOf("const ARCHIVE_COUNT_SQL"));
+  const activeTypes = [...block.matchAll(/^ {2}([a-z_]+): \{\n {4}active: true,/gm)].map((match) => match[1]);
+  ok(activeTypes.length >= 8, "не удалось собрать active-типы архива");
+  const thresholds = appJs.slice(appJs.indexOf("function archiveMoreHtml"), appJs.indexOf("let toastTimer"));
+  for (const type of activeTypes) {
+    ok(thresholds.includes(`${type}: STATE_ACTIVE_LIMIT`), `${type}: клиентский порог не совпадает с серверным`);
+  }
 });

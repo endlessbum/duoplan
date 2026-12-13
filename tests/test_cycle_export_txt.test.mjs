@@ -33,7 +33,7 @@ function extractLine(prefix) {
 const build = new Function(
   [
     extractLine("const clean = "),
-    extractLine("const EXPORT_FILE_SCHEMA = 1"),
+    extractLine("const EXPORT_FILE_SCHEMA = "),
     extractBraced("const EXPORT_LABELS = {"),
     extractBraced("function exportMemoryRow"),
     extractBraced("function exportDateRow"),

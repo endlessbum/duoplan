@@ -470,9 +470,14 @@
   function archiveMoreHtml(type, recentCount, label = "Показать ещё") {
     const cache = archiveCache[type];
     // Кнопка «Показать ещё» у активных наборов появляется только на границе
-    // 200 записей, у архивов — сразу после 10 недавних.
+    // 200 записей, у архивов — сразу после 10 недавних. Порог обязан совпадать
+    // с серверным: active-набор отдаёт в state первые STATE_ACTIVE_LIMIT
+    // записей, а страница архива продолжает их с того же смещения. Пропуск
+    // типа в карте давал ложную кнопку и пустую догрузку (дни рождения,
+    // личные желания).
     const threshold = {
-      tasks: STATE_ACTIVE_LIMIT, dates: STATE_ACTIVE_LIMIT, wishes: STATE_ACTIVE_LIMIT,
+      tasks: STATE_ACTIVE_LIMIT, dates: STATE_ACTIVE_LIMIT, birthdays: STATE_ACTIVE_LIMIT,
+      wishes: STATE_ACTIVE_LIMIT, private_wishes: STATE_ACTIVE_LIMIT,
       movies: STATE_ACTIVE_LIMIT, quotes: STATE_ACTIVE_LIMIT, places: STATE_ACTIVE_LIMIT,
       trips: STATE_ACTIVE_LIMIT, goals: STATE_ACTIVE_LIMIT, savings: STATE_ACTIVE_LIMIT
     }[type] || STATE_RECENT_LIMIT;
@@ -3022,10 +3027,12 @@
   const IMPORT_LABELS = {
     plans: "Планы (незавершённые)",
     movies: "Кино (непросмотренные)",
+    movie_groups: "Группы кино",
     dates: "Значимые даты",
     birthdays: "Дни рождения",
     places: "Места",
     trips: "Поездки",
+    savings: "Копилки и история взносов",
     memories: "Записи дневника",
     quotes: "Цитаты",
     wishes: "Желания (не подаренные)",
@@ -3062,7 +3069,7 @@
         <p class="settings-hint">Найдено в файле${envelope.version ? ` (экспорт версии ${esc(envelope.version)})` : ""} — отметьте, что добавить:</p>
         ${found.map(([key, rows]) => `
           <label class="field"><span><input type="checkbox" name="imp_${esc(key)}" checked> ${esc(IMPORT_LABELS[key] || key)} — ${rows.length}</span></label>`).join("")}
-        <p class="settings-hint">Записи добавятся к существующим, автором станете вы. Напоминания, приватность, время и точки просмотра восстанавливаются из файла; дубликаты кино и записей Фло пропускаются</p>
+        <p class="settings-hint">Записи добавятся к существующим, автором станете вы. Напоминания, приватность, время и точки просмотра восстанавливаются из файла; группы кино приходят с составом и порядком частей, копилки — с историей взносов. Дубликаты кино и записей Фло пропускаются</p>
       `,
       submitLabel: "Импортировать",
       onSubmit: async (fd) => {
@@ -3075,12 +3082,16 @@
           return appState;
         }
         // Ответ импорта — счётчики, а не состояние: подтягиваем свежий state.
+        // warnings — поездки, у которых копилки не было в поставке: это не
+        // дубль, и терять это в общем счётчике нельзя.
         const result = await request("/api/data/import", { method: "POST", body: { sections } });
         const total = Object.values(result?.counts || {}).reduce((sum, n) => sum + Number(n || 0), 0);
         const skippedTotal = Object.values(result?.skipped || {}).reduce((sum, n) => sum + Number(n || 0), 0);
-        showToast(skippedTotal
-          ? `Импортировано: ${total}, пропущено дублей: ${skippedTotal}`
-          : `Импортировано: ${total} записей`);
+        const unlinked = Number((result?.warnings || []).find((w) => w.code === "TRIPS_SAVINGS_UNLINKED")?.count || 0);
+        const parts = [`Импортировано: ${total}`];
+        if (skippedTotal) parts.push(`пропущено дублей: ${skippedTotal}`);
+        if (unlinked) parts.push(`поездок без привязки к копилке: ${unlinked}`);
+        showToast(parts.join(", "));
         const fresh = await request("/api/state");
         render();
         return fresh;
@@ -12342,6 +12353,11 @@
               <option value="" selected>Не выгружать</option>
               <option value="open">Не просмотренные</option>
             </select></label>
+            <label class="field"><span>Группы кино (стопки)</span><select name="movie_groups">
+              <option value="" selected>Не выгружать</option>
+              <option value="all">Все группы с составом</option>
+            </select></label>
+            <p class="settings-hint">Группы переносятся отдельным разделом: стопка восстанавливается с названием, типом и порядком частей. Без него фильмы придут отдельными карточками</p>
             <label class="field"><span>Значимые даты</span><select name="dates">
               <option value="">Не выгружать</option>
               <option value="all" selected>Все</option>
@@ -12361,6 +12377,12 @@
               <option value="" selected>Не выгружать</option>
               <option value="all">Все</option>
               <option value="mine">Только добавленные мной</option>
+            </select></label>
+            <p class="settings-hint">Привязка поездки к копилке восстанавливается, только если вместе с поездками выбран раздел «Копилки» и в нём есть нужная копилка. Иначе поездки придут без связи</p>
+            <label class="field"><span>Копилки и история взносов</span><select name="savings">
+              <option value="" selected>Не выгружать</option>
+              <option value="all">Общие и мои</option>
+              <option value="mine">Только мои</option>
             </select></label>
             <label class="field"><span>Записи дневника</span><select name="memories">
               <option value="" selected>Не выгружать</option>
@@ -12393,15 +12415,19 @@
           `,
           onSubmit: async (fd) => {
             const sections = {};
-            for (const key of ["plans", "movies", "dates", "birthdays", "places", "trips", "memories", "quotes", "wishes", "contacts", "health", "cycle"]) {
+            for (const key of ["plans", "movies", "movie_groups", "dates", "birthdays", "places", "trips", "savings", "memories", "quotes", "wishes", "contacts", "health", "cycle"]) {
               const value = fd.get(key);
               if (value) sections[key] = value;
             }
             // Ответ экспорта — счётчики, а не состояние приложения:
-            // appState не перезаписываем.
+            // appState не перезаписываем. warnings — связи, которые не
+            // попадут в файл (поездки без копилки).
             const result = await request("/api/data/export", { method: "POST", body: { sections } });
             const total = Object.values(result?.counts || {}).reduce((sum, n) => sum + Number(n || 0), 0);
-            showToast(`Файл «Экспорт» выслан от бота: ${total} записей`);
+            const unlinked = Number((result?.warnings || []).find((w) => w.code === "TRIPS_SAVINGS_UNLINKED")?.count || 0);
+            showToast(unlinked
+              ? `Файл выслан: ${total} записей. Поездок без привязки к копилке: ${unlinked} — выберите раздел «Копилки»`
+              : `Файл «Экспорт» выслан от бота: ${total} записей`);
             return appState;
           }
         });
