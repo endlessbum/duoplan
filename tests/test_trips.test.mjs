@@ -16,7 +16,8 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const workerSource = readFileSync(join(root, "worker.js"), "utf8")
+  .replace(/\r\n/g, "\n");
 const migrationSql = readFileSync(join(root, "migrations/0025_trips.sql"), "utf8");
 
 function extractBraced(text, declaration) {

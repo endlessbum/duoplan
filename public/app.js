@@ -1105,10 +1105,72 @@
   // вечно: пользователь не понимал, идёт ли сохранение.
   const REQUEST_TIMEOUT_MS = 20000;
 
+  // Telegram Serverless: Mini App вызывает единственный endpoint `api` через
+  // официальный мост — initData подставляет и проверяет платформа. Fetch-ветка
+  // ниже остаётся запасным путём (браузер вне Telegram и тестовые стенды).
+  function serverlessRequest(serverless, path, options, timezone) {
+    const [pathname, queryString = ""] = String(path).split("?");
+    const query = {};
+    for (const part of queryString.split("&")) {
+      if (!part) continue;
+      const index = part.indexOf("=");
+      const key = decodeURIComponent(index >= 0 ? part.slice(0, index) : part);
+      const value = decodeURIComponent(index >= 0 ? part.slice(index + 1) : "");
+      query[key] = value;
+    }
+    const input = {
+      path: pathname,
+      method: options.method || "GET",
+      query,
+      timezone,
+    };
+    if (options.body !== undefined) input.body = options.body;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(result ?? {});
+      };
+      const timer = setTimeout(() => {
+        const error = new Error("Сервер не ответил. Попробуйте ещё раз.");
+        error.status = 0;
+        finish(error);
+      }, REQUEST_TIMEOUT_MS);
+      try {
+        serverless.call("api", input, (err, result) => {
+          if (!err) {
+            finish(null, result);
+            return;
+          }
+          const parameters = err.parameters || {};
+          const error = new Error(err.message || err.description || "Не удалось выполнить запрос");
+          error.status = Number(parameters.status) || Number(err.status)
+            || (err.type === "ENDPOINT_ERROR" ? 400 : 500);
+          error.code = parameters.code;
+          finish(error);
+        });
+      } catch (error) {
+        error.status = error.status || 0;
+        finish(error);
+      }
+    });
+  }
+
   async function request(path, options = {}) {
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Moscow";
+    const serverless = tg?.Serverless;
+    if (path.startsWith("/api/") && serverless && typeof serverless.call === "function") {
+      return serverlessRequest(serverless, path, options, timezone);
+    }
     const headers = {
       "x-telegram-init-data": tg?.initData || "",
-      "x-timezone": Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Moscow",
+      "x-timezone": timezone,
       ...(options.body ? { "content-type": "application/json" } : {})
     };
     const controller = typeof AbortController === "function" ? new AbortController() : null;

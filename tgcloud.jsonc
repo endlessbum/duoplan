@@ -1,0 +1,12 @@
+{
+  // Mini App static files (index.html, app.html, app.css, app.js, zoom-guard.js).
+  "static": {
+    "source": "public"
+  },
+  // Every 15 minutes: morning digests, Flo and health reminders. Mirrors the
+  // Worker's wrangler.jsonc cron `*/15 * * * *`.
+  "schedules": {
+    "notification-tick": { "task": "notificationTick", "cron": "*/15 * * * *" }
+  },
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json"
+}
