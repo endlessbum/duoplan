@@ -8,6 +8,95 @@
 
 ---
 
+## PD-TGCLOUD-001 — production на Telegram Serverless
+
+**Статус:** принято владельцем продукта 2026-12-24; действует.
+
+**Решение:** production DuoPlan перенесён с Cloudflare Worker + D1 на Telegram
+Serverless (приложение app9029409841). Cloudflare Runtime (Worker, Wrangler, D1)
+полностью удалён из проекта; локальный Python-бот (`duoplan/`) остаётся
+legacy-инструментом и не является production. Исторические SQL-миграции D1 и
+инструменты переноса сохранены в `migrations/` и `scripts/migrations/`.
+
+### Обязательные ограничения для AI-ассистентов
+
+- Production-рантайм — `tgcloud/`: `endpoints/api.js`, `handlers/*`,
+  `tasks/notificationTick.js`, `lib/worker.js`. Это единственная актуальная
+  реализация backend; не создавай параллельный Worker/fallback и не возвращай
+  Cloudflare-зависимости.
+- В Telegram Serverless нет транзакций и enforcement внешних ключей: инварианты
+  держат 17 SQLite-триггеров (`tgcloud/lib/triggers-defs.js`, установка —
+  `tasks/installTriggers.js`, проверка — `tasks/verifyTriggers.js`). Не считай
+  `batch()` в `tgcloud/lib/db.js` транзакцией и не имитируй `BEGIN`/`COMMIT`.
+  `importData()` фиксирует строки последовательными `run()` с `RETURNING rowid AS rowid`
+  и при сбое удаляет только вставленные этой операцией строки.
+- Несекретную конфигурацию `OWNER_IDS` можно задавать через
+  `tasks/setConfig.js`; API-ключи OMDb/TMDb и Telegram-токены — секреты.
+  Не передавай секреты аргументами CLI (`tgcloud run`, `setConfig`): у
+  Telegram Serverless нет отдельного secret-manager. Секреты не коммить и не
+  выводи в логи. `.env`, `.dev.vars`, `.tgcloud/credentials` и дампы
+  `backups/` исключены из упаковки.
+- Загрузка кода (`npx tgcloud push`) и миграция схемы
+  (`npx tgcloud migrate --dry-run`, затем `npx tgcloud migrate`) — разные
+  операции. Сначала push, затем dry-run и migrate; код в окне между ними должен
+  быть совместим со старой схемой (fallback `photo_id`/`photos` и 503
+  `PHOTO_SCHEMA_PENDING`).
+- Диагностические задачи `tgcloud/tasks/dbProbe*` и `smoke*` запускаются только
+  с `{"allowTestWrite": true}` и только на тестовой базе.
+- `tgcloud push`, установка триггеров и миграции в production — только после
+  подтверждения владельца.
+- Процедура релиза/отката — `docs/telegram-serverless-release.md`; README
+  описывает и production, и legacy-поверхности.
+- Единственная актуальная схема — `tgcloud/schema.js` и `ensureSchema` в
+  `tgcloud/lib/worker.js`; тесты `tests/test_tgcloud_*.test.mjs` — часть
+  обязательного прогона `npm test`. В схеме 40 пользовательских таблиц;
+  snapshot import проверяет все таблицы схемы, включая `photos`, до первой
+  записи.
+- Статические HTTP-заголовки Mini App задаются в `tgcloud.jsonc`
+  (`static.headers`). Не добавляй `X-Frame-Options` и ограничивающий
+  `frame-ancestors`: Telegram Web открывает Mini App в iframe. Файл
+  `public/_headers` удалён и не возвращается.
+- Статика для деплоя собирается `npm run build:static` в `dist/`: JS/CSS
+  получают content-hashed имена `/assets/*.<hash>.*`; `immutable` применяется
+  только к `/assets/*`, но не к фиксированным именам.
+- Обновление определения триггера идёт через `ensureTriggers()` с
+  maintenance-флагом `app_meta.maintenance_triggers=1` на время `DROP`/`CREATE`;
+  не оставляй окно без бизнес-триггера. При сбое флаг остаётся — переустанови
+  триггеры.`
+
+---
+
+## PD-PHOTOS-001 — оригинальные фотографии
+
+**Статус:** принято владельцем продукта в финальном аудите 2026-12-25; действует.
+
+**Решение:** Фотографии дневника сохраняются на сервере в исходном бинарном
+виде (SQLite BLOB) и возвращаются пользователю без изменения содержимого.
+
+### Обязательные ограничения для AI-ассистентов
+
+- Не добавляй сжатие, перекодирование, уменьшение разрешения, замену оригинала
+  копией и не используй Base64 как формат хранения в БД; base64 допустим только
+  как транспорт JSON-моста Mini App.
+- Хранить: байты, имя, расширение, MIME type, размер, SHA-256, автора, связь с
+  записью и дату загрузки. Проверять сигнатуру содержимого, а не только MIME.
+- Доступ к фото — только участникам пары; чужие запросы получают 404. Удаление
+  записи удаляет связанное фото через триггер.
+- Не возвращай старые текстовые представления изображений и связанные ассеты.
+- Лимит файла 8 МБ; тело `/api/photos` — до 12 МБ. Не проводить стресс-тесты
+  заполнения на production.
+
+### Технические места реализации
+
+- `tgcloud/schema.js`: таблица `photos` (BLOB `data`) и `memories.photo_id`.
+- `tgcloud/lib/worker.js`: `POST /api/photos`, `GET/DELETE /api/photos/:id`,
+  валидация сигнатур и SHA-256, `MAX_PHOTO_BYTES`, проверка доступа.
+- `public/app.js`: `photoBlockInnerHtml`, `hydrateMemoryPhoto`,
+  `uploadMemoryPhoto`, загрузка оригинала из диалога дневника.
+- Тесты: `tests/test_photos_api.test.mjs` (реальные JPEG/PNG/WebP/GIF, валидные HEIC/HEIF, SHA-256, права), `tests/test_tgcloud_triggers.test.mjs`.
+
+---
+
 ## PD-UX-001 — масштабирование Telegram Mini App отключено
 
 **Статус:** принято владельцем продукта; действует; не требует пересмотра.
@@ -82,7 +171,7 @@
 
 ### Технические места реализации
 
-- `worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`, `itemRoute()`,
+- `tgcloud/lib/worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`, `itemRoute()`,
   `createGoal()`, новые обработчики пунктов.
 - `public/app.js`: `goalList()`, `goalCompleted()`, `goalItemRow()`,
   `goalItem()`, `renderGoalsList()`, диалог создания/правки.
@@ -132,7 +221,7 @@
 
 ### Технические места реализации
 
-- `worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`,
+- `tgcloud/lib/worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`,
   `archivePage()` (attachMovieRatings), `itemRoute()` (unwatched/rate).
 - `public/app.js`: `movieList()`, `watchedMovies()`, `movieItem()`,
   `movieSortValue()`, `buildMovieEntries()`, обработчики watched/unwatched/rate.
@@ -167,7 +256,7 @@
 
 ### Технические места реализации
 
-- `worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`,
+- `tgcloud/lib/worker.js`: `ARCHIVE_QUERIES`, `ARCHIVE_COUNT_SQL`, `state()`,
   `nextDateOccurrence`/`yearlyNext` (общая константа окна).
 - `public/app.js`: `datesOfKind()`, `dateItem()`, `birthdayItem()`,
   `renderDatesBody()`, `edit-item` (dates), `nextOccurrence()`.
@@ -245,8 +334,8 @@
   `.field.is-disabled`.
 - `duoplan/db/base.py`: миграция 19 (`ALTER TABLE dates ADD COLUMN
   show_years INTEGER NOT NULL DEFAULT 0`) и `SCHEMA_VERSION = 19`;
-  `scripts/export_sqlite_to_d1.py`: fallback `show_years → 0`
-  (BUG-3-04 аудита 2026-11-23).
+  исторический экспорт SQLite → D1 удалён в корректирующем этапе; fallback `show_years → 0`
+  больше не поддерживается (BUG-3-04 аудита 2026-11-23).
   Миграция 20 добавляет DB-триггеры пересечений периодов Фло.
 - Тесты: `tests/test_date_years.test.mjs`, `tests/test_item_cards.test.mjs`,
   `tests/test_weekly_digest.test.mjs`, `tests/test_data_export.test.mjs`,
@@ -303,7 +392,7 @@
 
 - `POST /api/memories` принимает необязательный `day` (YYYY-MM-DD); без него
   используется «сегодня» по поясу пары, как сейчас.
-- `PATCH /api/memories/:id` меняет `body`, `title`, `ascii_art` и `day`.
+- `PATCH /api/memories/:id` меняет `body`, `title` и `day`; фото управляются через `/api/photos`.
   Невалидная дата отклоняется 400; пустой `day` сохраняет прежнее значение.
 - Лента дневника (state, архив, превью на главной) сортируется по
   `day DESC, created_at DESC, id DESC`.
@@ -318,11 +407,11 @@
 
 - Не вводи author-guard для edit/delete memories: оба партнёра сознательно
   правят и удаляют любые записи пары (решение 2026-11-10).
-- Не удаляй ASCII-вложение из экспорта: `day`/`ascii_art` должны сохраняться.
+- Не удаляй `day` и оригинальные фотографии из данных пары; фото не перекодируются.
 
 ### Технические места реализации
 
-- `worker.js`: `createMemory`, `itemRoute` (PATCH memories), `state()`,
+- `tgcloud/lib/worker.js`: `createMemory`, `itemRoute` (PATCH memories), `state()`,
   `ARCHIVE_QUERIES.memories`, `EXPORT_SQL.memories`.
 - `public/app.js`: `add-memory`, `edit-item` (memories), `memoryItem()`,
   `homePreview`.
@@ -794,7 +883,7 @@
  классом в разметке: его определяет только замер при открытии.
 - Не меняйте на `position: fixed` без отдельного решения: меню остаётся
  привязанным к карточке при прокрутке.
-- Нативные `<select>` (палитра и детализация ASCII, сортировка кино) не
+- Нативные `<select>` (сортировка кино) не
  настраиваются — их список рисует WebView.
 
 ### Технические места реализации
@@ -881,7 +970,7 @@
 - Окно с правками показывает оверлей поверх содержимого с двумя кнопками:
   «Продолжить» (безопасное действие) и «Закрыть» (выйти без сохранения).
 - Правками считаются: ввод/смена полей формы, разметка тулбаром
-  форматирования, смена режима ASCII-вложения (preview/delete/replace),
+  форматирования, смена режима фото-вложения (keep/set/delete),
   несохранённый черновик менеджера группы кино (isDirty).
 - Открытое меню «⋮» внутри окна: тап за окном закрывает только меню,
   окно остаётся — как в списках.
@@ -896,7 +985,7 @@
 ### Обязательные ограничения для AI-ассистентов
 
 - Не заменяйте оверлей вложенным showModal — это осознанное решение.
-- Не считайте правкой ввод в ASCII-палитры и выбор файла — состояние
+- Не считайте правкой кнопки блока фото и выбор файла — состояние
   вложения отслеживается по его режиму, отмена предпросмотра должна
   оставлять окно «чистым».
 - Не делайте «×» прямым закрытием мимо подтверждения: она защищена так же,

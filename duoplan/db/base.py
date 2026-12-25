@@ -154,9 +154,7 @@ MIGRATIONS: dict[int, Sequence[str]] = {
         "ALTER TABLE pairs ADD COLUMN place_pick_id INTEGER",
         "ALTER TABLE pairs ADD COLUMN movie_pick_id INTEGER",
     ),
-    # ASCII-вложение записи дневника (migrations/0050): то же ALTER, что в D1
-    # и worker ensureSchema. Повторное применение глушится duplicate column.
-    17: ("ALTER TABLE memories ADD COLUMN ascii_art TEXT",),
+    17: (),
     # PD-WISHES-001: личные желания и время шеринга (migrations/0051).
     18: (
         "ALTER TABLE wishes ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0",

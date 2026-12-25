@@ -7,14 +7,14 @@
 // full update over.
 
 import { webhook } from './worker.js';
-import { makeEnv } from './env.js';
+import { makeEnvAsync } from './env.js';
 
 const SERVERLESS_SECRET = 'serverless-handler';
 
 export async function processUpdate(ctx) {
   const update = ctx?.update;
   if (!update || typeof update !== 'object') return { ok: true };
-  const env = makeEnv({ WEBHOOK_SECRET: SERVERLESS_SECRET });
+  const env = await makeEnvAsync({ WEBHOOK_SECRET: SERVERLESS_SECRET });
   const request = {
     headers: {
       get: (name) => (String(name).toLowerCase() === 'x-telegram-bot-api-secret-token'

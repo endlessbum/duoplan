@@ -9,7 +9,7 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const readme = readFileSync(join(root, "README.md"), "utf8");
-const worker = readFileSync(join(root, "worker.js"), "utf8");
+const worker = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const pythonBase = readFileSync(join(root, "duoplan", "db", "base.py"), "utf8");
 const appVersion = worker.match(/const APP_VERSION = "([^"]+)";/)?.[1];
 const schemaVersion = worker.match(/const DB_SCHEMA_VERSION = "([^"]+)";/)?.[1];

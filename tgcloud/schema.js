@@ -1,9 +1,6 @@
-// DuoPlan Telegram Serverless schema draft.
-// Derived from the production D1 inventory dated 2026-12-22.
+// DuoPlan Telegram Serverless schema.
 // Important: Telegram Serverless does not enforce foreign keys. All relationships
 // below are plain columns; cascades/orphan protection must be implemented in lib/.
-// d1_migrations is intentionally excluded: it is Cloudflare D1's migration ledger,
-// not an application table to carry over as part of the Serverless schema.
 
 import {
   table,
@@ -14,6 +11,7 @@ import {
   uniqueIndex,
   unique,
   primaryKey,
+  blob,
 } from 'sdk/db';
 
 // -----------------------------------------------------------------------------
@@ -148,8 +146,6 @@ export const dailyRolls = table('daily_rolls', {
   pairId: integer('pair_id').notNull(),
   day: text('day').notNull(),
   dailyValue: text('daily_value').notNull(),
-  doneBy: integer('done_by'),
-  doneAt: integer('done_at'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.pairId, t.day] }),
 }));
@@ -176,9 +172,28 @@ export const memories = table('memories', {
   day: text('day').notNull(),
   createdAt: integer('created_at').notNull(),
   title: text('title'),
-  asciiArt: text('ascii_art'),
+  photoId: integer('photo_id'),
 }, (t) => ({
   pairIdx: index('idx_memories_pair').on(t.pairId, t.createdAt),
+}));
+
+// Original binary photos. Bytes are stored as BLOB, never base64 in the DB.
+export const photos = table('photos', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  pairId: integer('pair_id').notNull(),
+  ownerId: integer('owner_id').notNull(),
+  entityType: text('entity_type').notNull().default('memory'),
+  entityId: integer('entity_id').notNull(),
+  filename: text('filename').notNull(),
+  extension: text('extension').notNull(),
+  mimeType: text('mime_type').notNull(),
+  size: integer('size').notNull(),
+  sha256: text('sha256').notNull(),
+  data: blob('data').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({
+  entityIdx: index('idx_photos_entity').on(t.entityType, t.entityId),
+  pairIdx: index('idx_photos_pair').on(t.pairId),
 }));
 
 export const notes = table('notes', {

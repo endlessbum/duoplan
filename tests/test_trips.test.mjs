@@ -16,7 +16,8 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8")
+const triggerSource = readFileSync(join(root, "tgcloud/lib/triggers-defs.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8")
   .replace(/\r\n/g, "\n");
 const migrationSql = readFileSync(join(root, "migrations/0025_trips.sql"), "utf8");
 
@@ -140,7 +141,7 @@ test("worker: маршруты поездок на месте", () => {
   ok(workerSource.includes('if (request.method === "POST" && url.pathname === "/api/trips")'), "нет POST /api/trips");
   ok(workerSource.includes("const visitToggle") && workerSource.includes("trips: visitToggle"), "нет ветки visited/unvisited у поездок");
   ok(/trips: \{ title: \{ type: "string", maxLength: 120 \}, note: \{ type: "string", maxLength: 600 \}, saving_id: \{ type: "number" \} \}/.test(workerSource), "trips нет в patchSchemas");
-  ok(workerSource.includes("DELETE FROM trips WHERE pair_id=?"), "trips нет в каскаде leavePair");
+  ok(triggerSource.includes("DELETE FROM trips WHERE pair_id = OLD.id"), "trips нет в каскаде удаления пары/триггеров");
 });
 
 test("worker: состояние и схема", () => {
@@ -191,7 +192,7 @@ test("worker: поездка создаётся с копилкой и пров�
   ok(workerSource.includes("new_saving: { type: \"object\" }"), "POST не принимает новую копилку");
   // Аудит 2026-11-23 (REL-2B-02): копилка и поездка — один batch,
   // компенсирующее удаление больше не нужно; BUG-2A-08: двойной выбор запрещён.
-  ok(workerSource.includes("(SELECT last_insert_rowid())"), "saving_id новой копилки не связан с INSERT'ом поездки в одном batch");
+  ok(workerSource.includes("RETURNING id") && workerSource.includes("DELETE FROM savings WHERE id=?"), "новая копилка создаётся через RETURNING id с компенсацией");
   ok(workerSource.includes('"INVALID_SAVING_CHOICE"'), "нет запрета одновременных saving_id и new_saving");
   ok(workerSource.includes("saving_id INTEGER REFERENCES savings(id) ON DELETE SET NULL"), "схема trips без связи");
 });

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("../worker.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../tgcloud/lib/worker.js", import.meta.url), "utf8");
 // Константы объявлены в блоке Фло, функции — в блоке «Здоровье»: собираем оба.
 const constants = [
   source.slice(source.indexOf('const HEALTH_MED_FORMS'), source.indexOf("\n", source.indexOf('const HEALTH_MED_FORMS'))),

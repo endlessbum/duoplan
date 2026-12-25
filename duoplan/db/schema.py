@@ -76,7 +76,7 @@ SCHEMA: list[str] = [
     (
         "CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE, "
-        "author_id INTEGER NOT NULL, title TEXT, body TEXT NOT NULL, ascii_art TEXT, "
+        "author_id INTEGER NOT NULL, title TEXT, body TEXT NOT NULL, photo_id INTEGER, "
         "day TEXT NOT NULL, created_at INTEGER NOT NULL)"
     ),
     (

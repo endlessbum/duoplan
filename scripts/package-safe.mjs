@@ -18,13 +18,15 @@ const allowedTopLevel = [
   "requirements.txt",
   "pyproject.toml",
   "package.json",
-  "worker.js",
-  "wrangler.jsonc",
+  "package-lock.json",
+  "tgcloud.jsonc",
   "public",
   "duoplan",
   "tests",
   "scripts",
   "migrations",
+  "docs",
+  "tgcloud",
 ];
 
 const forbiddenNames = new Set([
@@ -34,9 +36,9 @@ const forbiddenNames = new Set([
   ".pytest_cache",
   "__pycache__",
   ".workbuddy-ai",
+  ".tgcloud",
   ".venv",
   "node_modules",
-  ".wrangler",
   ".kiro",
 ]);
 
@@ -127,7 +129,7 @@ with zipfile.ZipFile(${JSON.stringify(zipName)}) as z:
         if (low == ".env" or low.endswith("/.env") or ".env/" in low or low == ".dev.vars"
             or low.endswith("/.dev.vars") or ".dev.vars/" in low or low.endswith(".pyc")
             or "__pycache__" in low or ".pytest_cache" in low or ".workbuddy-ai" in low or ".venv" in low
-            or "node_modules" in low or ".wrangler" in low or low.endswith(".db") or low.endswith(".db-wal")
+            or "node_modules" in low or ".tgcloud" in low or low.endswith(".db") or low.endswith(".db-wal")
             or low.endswith(".db-shm") or low.endswith(".db-journal")):
             bad.append(n)
 if bad:

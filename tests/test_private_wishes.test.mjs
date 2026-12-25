@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = process.cwd();
-const worker = readFileSync(join(root, "worker.js"), "utf8");
+const worker = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const app = readFileSync(join(root, "public/app.js"), "utf8");
 
 function braced(source, signature) {

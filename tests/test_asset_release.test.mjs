@@ -20,7 +20,7 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 
-const ASSETS = ["app.js", "app.css", "nav.js", "zoom-guard.js", "ascii-converter.js"];
+const ASSETS = ["app.js", "app.css", "nav.js", "zoom-guard.js"];
 
 function actualHashes() {
   const hashes = {};
@@ -38,7 +38,7 @@ function versionKey(v) {
 }
 
 test("asset-release: последняя запись релиза — текущий APP_VERSION с актуальными хешами", () => {
-  const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+  const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
   const version = workerSource.match(/const APP_VERSION = "([^"]+)";/)?.[1];
   ok(version, "APP_VERSION в worker.js не найден");
 
@@ -69,7 +69,7 @@ test("asset-release: последняя запись релиза — текущ
 });
 
 test("asset-release: все ?v= в app.html и index.html — текущая версия, манифестные ассеты подключены", () => {
-  const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+  const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
   const version = workerSource.match(/const APP_VERSION = "([^"]+)";/)?.[1];
   ok(version, "APP_VERSION в worker.js не найден");
   // BUG-5-01 (аудит 2026-11-23): обе HTML-точки входа проверяются одинаково —

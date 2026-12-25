@@ -12,7 +12,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -49,7 +49,7 @@ function extractConstArray(name) {
 const buildApi = new Function(
   "json", "ensureSchemaOnce", "telegramUser", "validTimeZone", "ensureUser",
   "rateLimit", "readJson", "state", "membership", "ownerIds",
-  "cycleState", "telegramForm", "healthState",
+  "cycleState", "telegramForm", "healthState", "InputFile",
   [
     extractBraced("class HttpError"),
     extractLine("const ACCENT_KEYS"),
@@ -186,7 +186,8 @@ function makeEnv({ method = "GET", path = "/api/cycle/stats", body = {}, gender 
       if (telegramCalls) telegramCalls.push({ method: methodName, form });
       return { ok: true };
     },
-    async () => ({ meds: [], reminders: [] })
+    async () => ({ meds: [], reminders: [] }),
+    class InputFile { constructor(bytes, name, options = {}) { this.bytes = bytes; this.name = name; this.type = options.type; } async text() { return new TextDecoder().decode(this.bytes); } }
   );
   return { api, env: { DB: db }, request, writes: db.writes };
 }
@@ -384,7 +385,15 @@ function makeDailyDB() {
           }
           return { results: [] };
         },
-        async run() { writes.push({ sql, args: stmt.__args }); return { meta: { changes: 1 } }; }
+        async run() {
+          writes.push({ sql, args: stmt.__args });
+          if (sql.startsWith("INSERT OR IGNORE INTO daily_completions")) {
+            if (completed.has(777)) return { meta: { changes: 0 } };
+            completed.add(777);
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 1 } };
+        }
       };
       return stmt;
     },
@@ -408,8 +417,9 @@ test("D1: /api/daily/done — awarded:true при захвате, повтор �
   equal(res1.data.awarded, true, "первый вызов начисляет");
   const res2 = await api(request, env, new URL("https://t.test/api/daily/done"));
   equal(res2.data.awarded, false, "повтор — уже отмечено, без повторного XP");
-  const batches = env.DB.writes.filter(w => w.sql === "BATCH");
-  equal(batches.length, 1, "batch с INSERT+UPDATE XP вызван ровно один раз");
+  const inserts = env.DB.writes.filter(w => w.sql.startsWith("INSERT OR IGNORE INTO daily_completions"));
+  equal(inserts.length, 1, "повторный вызов не пытается записать день заново");
+  equal(env.DB.writes.some(w => w.sql === "BATCH"), false, "batch больше не используется");
 });
 
 test("D2: /api/daily/done без user_b → 409 PAIR_INCOMPLETE", async () => {

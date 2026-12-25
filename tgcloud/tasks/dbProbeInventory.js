@@ -1,6 +1,8 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const triggers = await db.all(`SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`);
   const tables = await db.all(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'duoplan_probe_%' ORDER BY name`);
   const counts = {};

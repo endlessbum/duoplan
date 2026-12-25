@@ -1,10 +1,31 @@
 {
   // Mini App static files (index.html, app.html, app.css, app.js, zoom-guard.js).
   "static": {
-    "source": "public"
+    "source": "dist",
+    // Global security policy. Do not add X-Frame-Options or frame-ancestors:
+    // Telegram Web opens the Mini App inside an iframe.
+    "headers": [
+      {
+        "path": "/*",
+        "set": {
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://t.me https://*.telesco.pe https://*.telegram.org https://cdn-telegram.org; connect-src 'self'; base-uri 'none'; form-action 'self'",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+          "Cache-Control": "no-cache"
+        }
+      },
+      {
+        "path": "/assets/*",
+        "set": { "Cache-Control": "public, max-age=31536000, immutable" }
+      },
+      {
+        "path": "/favicon.svg",
+        "set": { "Cache-Control": "public, max-age=86400" }
+      }
+    ]
   },
-  // Every 15 minutes: morning digests, Flo and health reminders. Mirrors the
-  // Worker's wrangler.jsonc cron `*/15 * * * *`.
+  // Every 15 minutes: morning digests, Flo and health reminders.
   "schedules": {
     "notification-tick": { "task": "notificationTick", "cron": "*/15 * * * *" }
   },

@@ -1,7 +1,9 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import { prepare, batch, compileQuery } from '../lib/db.js';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const t = 'duoplan_probe_adapter_20261224_v2';
   const out = {};
   const compiled = compileQuery(

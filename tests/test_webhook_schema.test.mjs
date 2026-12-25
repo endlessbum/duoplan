@@ -15,7 +15,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 test("ensureSchema создаёт индекс по received_at", () => {
   match(source, /CREATE INDEX IF NOT EXISTS idx_telegram_updates_received_at ON telegram_updates\(received_at\)/);

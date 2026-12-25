@@ -16,7 +16,8 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const triggerSource = readFileSync(join(root, "tgcloud/lib/triggers-defs.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const migrationSql = readFileSync(join(root, "migrations/0026_goals.sql"), "utf8");
 
 function extractBraced(text, declaration) {
@@ -182,7 +183,7 @@ test("worker: маршруты целей на месте", () => {
   ok(workerSource.includes('if (request.method === "POST" && url.pathname === "/api/goals")'), "нет POST /api/goals");
   ok(/async goal_items\(\)/.test(workerSource), "нет ветки done/reopen у пунктов цели");
   ok(workerSource.includes("async function ensureGoalVisible"), "нет проверки видимости личных целей");
-  ok(workerSource.includes("DELETE FROM goal_items WHERE pair_id=?") && workerSource.includes("DELETE FROM goals WHERE pair_id=?"), "goals нет в каскаде leavePair");
+  ok(triggerSource.includes("DELETE FROM goal_items WHERE goal_id = OLD.id") && triggerSource.includes("DELETE FROM goals WHERE pair_id"), "goals нет в каскаде удаления пары/триггеров");
   ok(/INVALID_ITEMS/.test(workerSource), "нет валидации пунктов");
 });
 
@@ -257,19 +258,14 @@ test("миграция 0026: обе таблицы и индексы, соста
 // один batch, D1 исполняет его единой транзакцией. Компенсирующее удаление
 // больше не нужно: аварийное завершение между INSERT'ами не оставляет
 // «невидимой» цели без пунктов, отдельной паузы между INSERT'ами нет.
-test("создание цели атомарно: цель и пункты одним batch", () => {
+test("создание цели: RETURNING id и компенсация без batch", () => {
   const createGoalSource = workerSource.slice(
     workerSource.indexOf("async function createGoal"),
     workerSource.indexOf('"/api/movies"')
   );
   ok(createGoalSource.includes("INSERT INTO goals(pair_id,created_by,title,is_private,created_at)"),
     "нет INSERT цели");
-  ok(createGoalSource.includes("json_each(?)"),
-    "пункты не вставляются одним оператором batch'а");
-  ok(createGoalSource.includes("(SELECT last_insert_rowid())"),
-    "goal_id пунктов не связан с INSERT'ом цели");
-  ok(!createGoalSource.includes("DELETE FROM goals WHERE id=?"),
-    "компенсирующее удаление не должно вернуться");
-  ok(!createGoalSource.includes("goal cleanup failed"),
-    "компенсация больше не нужна — batch атомарен");
+  ok(createGoalSource.includes("RETURNING id"), "id цели не получен безопасно");
+  ok(createGoalSource.includes("json_each(?)"), "пункты не вставляются одним оператором");
+  ok(createGoalSource.includes("DELETE FROM goals WHERE id=?"), "нет компенсации при сбое вставки пунктов");
 });

@@ -21,7 +21,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -143,7 +143,7 @@ const ROWS = {
   task_done: [{ id: 2, title: "P", marker: "TASK_DONE", status: "done", day: null, time: null, monthly: 0, yearly: 0, is_private: 0, created_by: USER_ID, created_at: 4, completed_at: 3 }],
   date_date: [{ id: 3, title: "P", marker: "DATE_DATE", kind: "date", day: "2030-02-01", time: null, recurs: 1, monthly: 0, is_private: 0, created_by: USER_ID, created_at: 3 }],
   date_bday: [{ id: 4, title: "P", marker: "DATE_BDAY", kind: "birthday", day: "2030-03-01", time: null, recurs: 1, monthly: 0, is_private: 0, created_by: USER_ID, created_at: 2 }],
-  memory: [{ id: 5, marker: "MEMORY", author_id: USER_ID, title: null, body: "B", ascii_art: null, day: "2026-11-20", created_at: 1, display_name: "Тест" }],
+  memory: [{ id: 5, marker: "MEMORY", author_id: USER_ID, title: null, body: "B", photo_id: null, day: "2026-11-20", created_at: 1, display_name: "Тест" }],
   wish_open: [{ id: 6, marker: "WISH_OPEN", body: "B", owner_id: USER_ID, created_at: 1, done_at: null, url: null, comment: null, is_private: 0, shared_at: null, display_name: "Тест" }],
   wish_done: [{ id: 7, marker: "WISH_DONE", body: "B", owner_id: USER_ID, created_at: 1, done_at: 2, url: null, comment: null, is_private: 0, shared_at: null, display_name: "Тест" }],
   wish_priv: [{ id: 8, marker: "WISH_PRIV", body: "B", owner_id: USER_ID, created_at: 1, done_at: null, url: null, comment: null, is_private: 1, shared_at: null, display_name: "Тест" }],

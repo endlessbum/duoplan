@@ -16,7 +16,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 test("вебхук читает тело через update?.message и не падает на null", () => {
   const body = source.slice(source.indexOf("async function webhook"));
@@ -43,15 +43,16 @@ function loadTelegram(fetchImpl) {
   }
   const body = source.slice(start, end);
   const calls = [];
-  const factory = new Function("fetch", "setTimeout", `
+  const factory = new Function("botApi", "setTimeout", `
     ${idempotent}
     ${body}
     return telegram;
   `);
-  const telegram = factory(async (url, init) => {
-    calls.push(init.body);
-    return fetchImpl(calls.length, url, init);
-  }, (fn) => fn());
+  const botApi = new Proxy({}, { get: (_, method) => async (payload) => {
+    calls.push({ method: String(method), payload });
+    return fetchImpl(calls.length, method, payload);
+  }});
+  const telegram = factory(botApi, (fn) => fn());
   return { telegram, calls };
 }
 
@@ -66,15 +67,15 @@ test("сетевая ошибка не повторяет sendMessage (инач�
 test("сетевая ошибка повторяет идемпотентный getMe", async () => {
   const { telegram, calls } = loadTelegram(async () => { throw new Error("network down"); });
   await rejects(telegram(env, "getMe", {}), /network down/);
-  equal(calls.length, 3, "getMe ретраится: попытка + 2 повтора");
+  equal(calls.length, 1, "SDK сам отвечает за сетевые повторы; telegram() не дублирует вызов");
 });
 
 test("429 повторяется и для sendMessage: сообщение не было отправлено", async () => {
-  const { telegram, calls } = loadTelegram(async () => ({
-    ok: false,
-    status: 429,
-    text: async () => JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } })
-  }));
+  const { telegram, calls } = loadTelegram(async () => {
+    const error = new Error("Telegram API 429");
+    error.code = 429;
+    throw error;
+  });
   await rejects(telegram(env, "sendMessage", { chat_id: 1, text: "привет" }), /Telegram API 429/);
   equal(calls.length, 3);
 });
@@ -114,8 +115,8 @@ test("версии не опережают текущую дату и схема
   ok(compare(appParts, today) <= 0, `APP_VERSION ${app} в будущем`);
   ok(compare(schemaParts, appParts) <= 0, "версия схемы новее версии приложения");
   // Версии схемы и приложения совпадают на релизе (текущая версия — 2026.12.25.1).
-  deepStrictEqual(schema, "2026.12.25.1", "версия схемы обновлена");
-  deepStrictEqual(app, "2026.12.25.1", "версия приложения обновлена");
+  deepStrictEqual(schema, "2026.12.25.2", "версия схемы обновлена");
+  deepStrictEqual(app, "2026.12.25.2", "версия приложения обновлена");
 });
 
 // Резерв кода на этапе гейта: зарезервированный код открывает приватный бот
@@ -185,11 +186,10 @@ test("PRIVATE_BOT без OWNER_IDS — ошибка конфигурации, а
     "webhook: проверка должна быть до INSERT в telegram_updates");
 });
 
-test("OWNER_IDS вынесен из wrangler.jsonc в окружение", () => {
-  const cfg = readFileSync(join(root, "wrangler.jsonc"), "utf8");
-  ok(!/"OWNER_IDS"\s*:/.test(cfg), "ID владельца снова лежит в конфигурации репозитория");
-  match(cfg, /"PRIVATE_BOT"\s*:\s*"true"/, "нет флага приватного режима");
-  // Оба гейта используют флаг; проверка живёт рядом с ownerIds в api/webhook.
+test("OWNER_IDS хранится в kv Telegram Serverless, а не в репозитории", () => {
+  const envSource = readFileSync(join(root, "tgcloud", "lib", "env.js"), "utf8");
+  ok(envSource.includes("config:owner_ids"), "env.js не читает owner ids из kv");
+  ok(!readFileSync(join(root, "tgcloud.jsonc"), "utf8").includes("1218491598"), "ID владельца не должен лежать в конфигурации");
   equal((source.match(/PRIVATE_BOT_MISCONFIGURED/g) || []).length, 2,
     "ожидается по одной проверке в api() и webhook()");
 });

@@ -1,44 +1,51 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
-.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 data/
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
-tests/__pycache__/
+
+# Secrets and local state
+.env
 .dev.vars
-.wrangler/
+.tgcloud/
+
+# Node
 node_modules/
+
+# Local tooling and IDE
 .workbuddy-ai/
-.pytest_cache/
-data/*.db
-data/*.sql
-backups/
-_cc.py
-_lv.py
-_smoke.py
 .kiro/
-DuoPlan.zip
-desktop.ini
 .zcode/
 .zwork/
-.ruff_cache/
+.devin/
 .devin/config.local.json
 .idea/
 .vscode/
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# Logs and coverage
 *.log
 .coverage
 coverage.xml
 htmlcov/
-.mypy_cache/
-.DS_Store
-Thumbs.db
-.devin/
+
+# Backups and handoff artifacts
+backups/
+DuoPlan.zip
+dist/
 Анализ/
 Анализ.zip
-AGENTS.md
-.tgcloud/
-Пуш.md
-.tgcloud/
+
+# Temporary scripts
+_cc.py
+_lv.py
+_smoke.py

@@ -1,3 +1,4 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 
 const TG = 900000001;
@@ -14,7 +15,8 @@ async function rejectedBy(operation, marker) {
   }
 }
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const result = {};
   try {
     await db.run(

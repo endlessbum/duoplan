@@ -19,7 +19,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 // Разрыв SELECT..FROM не может пересекать границы SQL-строки: внутри списка
 // колонок нет ни закрывающих кавычек, ни скобок (COUNT(*) даёт ")" — но это

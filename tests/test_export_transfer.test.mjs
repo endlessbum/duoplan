@@ -15,7 +15,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -39,7 +39,7 @@ function extractLine(prefix) {
 
 const buildApi = new Function(
   "json", "ensureSchemaOnce", "telegramUser", "validTimeZone", "ensureUser",
-  "rateLimit", "readJson", "state", "membership", "ownerIds", "telegramForm",
+  "rateLimit", "readJson", "state", "membership", "ownerIds", "telegramForm", "InputFile",
   [
     extractBraced("class HttpError"),
     extractLine("const now = "),
@@ -48,15 +48,12 @@ const buildApi = new Function(
     extractLine("const APP_VERSION"),
     extractLine("const ACCENT_KEYS"),
     extractLine("const STATE_ACTIVE_LIMIT"),
-    extractLine("const ASCII_ART_MAX_COLUMNS = 144"),
-    extractLine("const ASCII_ART_MAX_ROWS = 120"),
-    extractLine("const ASCII_ART_MAX_LENGTH = 18000"),
     extractBraced("function validateSchema"),
     extractBraced("function textField"),
     extractBraced("function validDate"),
     extractBraced("function optionalTime"),
     extractBraced("function showYearsValue"),
-    extractBraced("function validateAsciiArt"),
+    extractBraced("function parseUrlString"),
     extractBraced("function wishUrl"),
     extractBraced("function validTimeZone"),
     extractBraced("function contactNewId"),
@@ -166,7 +163,8 @@ function makeEnv({ pair, rows = {}, body = {}, tgId = 777, gender = "male", chan
     async (env, method, form) => {
       uploads.push({ env, method, form });
       return { ok: true };
-    }
+    },
+    class InputFile { constructor(bytes, name, options = {}) { this.bytes = bytes; this.name = name; this.type = options.type; } async text() { return new TextDecoder().decode(this.bytes); } }
   );
   return { api, env: { DB: db }, queries, request, uploads };
 }
@@ -222,9 +220,10 @@ test("B6: импорт группы создаёт стопку и связи с
   const groupId = groupInsert.args[0];
   const items = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO movie_group_items"));
   equal(items.length, 2, "связи группы не созданы");
+  const movieIds = env0.queries.filter((q) => q.sql.includes("INTO movies(")).map((q) => q.args[0]);
   deepStrictEqual(items.map((q) => [q.args[1], q.args[2], q.args[3]]), [
-    [groupId, 1001, 0],
-    [groupId, 1002, 1]
+    [groupId, movieIds[0], 0],
+    [groupId, movieIds[1], 1]
   ], "порядок или id частей неверны");
   // Просмотренная часть создаётся просмотренной, а не сбрасывается в «хочу».
   const watchedInsert = env0.queries.filter((q) => q.sql.includes("INTO movies("))[1];
@@ -399,17 +398,21 @@ test("B7: импорт создаёт копилку, взносы и привя
   const response = await callImport(env0);
   const savingInsert = env0.queries.find((q) => q.sql.startsWith("INSERT INTO savings("));
   ok(savingInsert, "копилка не создана");
-  // B14: id копилки резервируется до batch и становится первым bind-ом.
-  deepStrictEqual(savingInsert.args, [1001, 3, 777, "shared", "На море", 100000, 30000, 100]);
+  // id копилки резервируется заранее и становится первым bind-ом.
+  const savingId = savingInsert.args[0];
+  ok(Number.isInteger(savingId) && savingId > 0, "id копилки не выделен");
+  deepStrictEqual(savingInsert.args.slice(1), [3, 777, "shared", "На море", 100000, 0, 100]);
+  const collectedUpdate = env0.queries.find((q) => q.sql.startsWith("UPDATE savings SET collected="));
+  deepStrictEqual(collectedUpdate.args, [30000, savingId], "итог копилки не выставлен после взносов");
   const deposits = env0.queries.filter((q) => q.sql.includes("INSERT INTO savings_deposits"));
   deepStrictEqual(deposits.map((q) => q.args), [
-    [1001, 888, 20000, 110],
+    [savingId, 888, 20000, 110],
     // 999 — не участник этой пары: автором становится импортёр.
-    [1001, 777, 10000, 120]
+    [savingId, 777, 10000, 120]
   ], "взносы не восстановлены");
   const tripInsert = env0.queries.find((q) => q.sql.startsWith("INSERT INTO trips("));
   ok(tripInsert, "поездка не создана");
-  equal(tripInsert.args[8], 1001, "поездка не привязана к новой копилке");
+  equal(tripInsert.args[8], savingId, "поездка не привязана к новой копилке");
   deepStrictEqual(response.data, { ok: true, counts: { savings: 1, trips: 1 }, skipped: {} });
 });
 
@@ -515,5 +518,6 @@ test("B9: импорт поездок вместе с копилкой не да
   });
   const response = await callImport(env0);
   equal(response.data.warnings, undefined, "ложное предупреждение при полном наборе");
-  equal(env0.queries.find((q) => q.sql.startsWith("INSERT INTO trips(")).args[8], 1001);
+  const savingId = env0.queries.find((q) => q.sql.startsWith("INSERT INTO savings(")).args[0];
+  equal(env0.queries.find((q) => q.sql.startsWith("INSERT INTO trips(")).args[8], savingId);
 });

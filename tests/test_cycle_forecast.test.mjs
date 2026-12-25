@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 
 // Берём блок Фло из worker.js и исполняем его отдельно: прогноз должен
 // совпадать с тем, что видит владелица, без поднятого Worker'а.
-const source = readFileSync(new URL("../worker.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../tgcloud/lib/worker.js", import.meta.url), "utf8");
 const block = source.slice(source.indexOf("// ---- Фло"), source.indexOf("async function ensureSchema(env)"));
 const { cycleForecast, cycleDayNum, cycleViewForPartner, cycleExportPayload, cycleOnboardPlan, cycleReminderKinds, cycleStats, cyclePhaseTip, cycleInsights } = new Function("DEFAULT_TZ", `${block}; return { cycleForecast, cycleDayNum, cycleViewForPartner, cycleExportPayload, cycleOnboardPlan, cycleReminderKinds, cycleStats, cyclePhaseTip, cycleInsights };`)("Europe/Moscow");
 const profile = { avg_cycle_length: 28, avg_period_length: 5 };

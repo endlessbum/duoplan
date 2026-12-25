@@ -4,10 +4,14 @@
 // skips the rest.
 
 import { sendDigests, sendCycleReminders, sendHealthReminders } from '../lib/worker.js';
-import { makeEnv } from '../lib/env.js';
+import { makeEnvAsync } from '../lib/env.js';
+import { verifyTriggers } from '../lib/triggers.js';
 
 export default async function () {
-  const env = makeEnv();
+  // Cron is the production preflight: invariants that used to rely on an atomic batch
+  // transactions cannot work without the database triggers.
+  await verifyTriggers();
+  const env = await makeEnvAsync();
 
   try {
     await sendDigests(env);

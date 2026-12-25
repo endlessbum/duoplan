@@ -6,7 +6,7 @@
 
 import { EndpointError } from 'sdk';
 import { api as handleApi, HttpError } from '../lib/worker.js';
-import { makeEnv } from '../lib/env.js';
+import { makeEnvAsync } from '../lib/env.js';
 
 function buildRequest(input, ctx, method, bodyText) {
   const headers = {
@@ -60,7 +60,7 @@ export default async function (input, ctx) {
   };
 
   try {
-    const response = await handleApi(buildRequest(input, ctx, method, bodyText), makeEnv(), url, null);
+    const response = await handleApi(buildRequest(input, ctx, method, bodyText), await makeEnvAsync(), url, null);
     if (response && typeof response === 'object' && typeof response.body === 'string') {
       return JSON.parse(response.body);
     }

@@ -1,4 +1,10 @@
-import { api as botApi, fetch as platformFetch, InputFile } from 'sdk';
+import { api as botApi, fetch as sdkFetch, InputFile } from 'sdk';
+
+// Outbound HTTP goes through the platform fetch in production; tests and local
+// stand setups can provide a global fetch mock.
+function platformFetch(url, options) {
+  return typeof globalThis.fetch === "function" ? globalThis.fetch(url, options) : sdkFetch(url, options);
+}
 
 const DAILY_ACTIONS = [
   "Выделите 15 минут только друг для друга — без телефонов и дел",
@@ -23,15 +29,15 @@ function dailyAction(pairId, day) {
   return DAILY_ACTIONS[seed % DAILY_ACTIONS.length];
 }
 
-const APP_VERSION = "2026.12.25.1";
-// Версия схемы D1 — дата последнего изменения структуры таблиц, формат YYYY.MM.DD
+const APP_VERSION = "2026.12.25.2";
+// Версия схемы SQLite — дата последнего изменения структуры таблиц, формат YYYY.MM.DD
 // (суффикс .N — вторая и дальнейшие смены схемы за тот же день: строка обязана
 // отличаться от уже записанной в app_meta, иначе ensureSchema пропустит ALTER'ы
 // и новая колонка никогда не появится на работающей базе).
 // Она не может опережать текущую дату: записанная «на будущее» версия совпадёт
 // с проверкой в ensureSchema() раньше, чем схема реально изменится, и следующая
 // миграция с той же датой будет молча пропущена. На релизе обе версии совпадают.
-const DB_SCHEMA_VERSION = "2026.12.25.1";
+const DB_SCHEMA_VERSION = "2026.12.25.2";
 // Версия схемы, в которой впервые появился бэкфилл категорий шеринга Фло
 // (migrations/0042). Базы с уже записанной версией не младше неё прогоняли
 // backfill раньше — повторять UPDATE нельзя: он затирает выбор категорий
@@ -67,7 +73,7 @@ const RECURRENCE_YEARS = 10;
 const ARCHIVE_PAGE_SIZE = 20;
 const ARCHIVE_QUERIES = {
   memories: {
-    sql: `SELECT m.id,m.author_id,m.title,m.body,m.ascii_art,m.day,m.created_at,u.display_name FROM memories m
+    sql: `SELECT m.id,m.author_id,m.title,m.body,m.photo_id,m.day,m.created_at,u.display_name FROM memories m
       LEFT JOIN users u ON u.tg_id=m.author_id WHERE m.pair_id=? ORDER BY m.day DESC, m.created_at DESC, m.id DESC LIMIT ? OFFSET ?`
   },
   done_tasks: {
@@ -170,7 +176,7 @@ const ARCHIVE_QUERIES = {
   }
 };
 
-// Схема D1 поднимается один раз на изолят Worker (CREATE IF NOT EXISTS + ADD COLUMN).
+// Схема SQLite поднимается один раз на изолят (CREATE IF NOT EXISTS + ADD COLUMN).
 // Это закрывает случай, когда миграции 0003/0004/0005 ещё не применены на remote.
 const schemaReady = new WeakMap();
 async function ensureSchemaOnce(env) {
@@ -219,48 +225,7 @@ function textField(body, key, max, label) {
   return value;
 }
 
-// ASCII-вложение записи дневника (migrations/0050): готовый моноширинный
-// текст, сгенерированный в браузере. Оригинал фото сюда не попадает и не
-// хранится — в базе только итоговый рисунок.
-//
-// НЕ пропускать через clean()/textField(): trim() срезал бы завершающие
-// пробелы строк, которые для рисунка значимы (план ASCII-дневника, §4.2).
-// Контракт v1: <=48 символов в строке, <=40 строк, <=2000 кодовых точек,
-// переводы строк только LF, управляющие символы запрещены, пустое значение
-// (null/"") — «вложения нет». Пробелы по краям строки сохраняются.
-const ASCII_ART_MAX_COLUMNS = 144;
-const ASCII_ART_MAX_ROWS = 120;
-const ASCII_ART_MAX_LENGTH = 18000;
-function validateAsciiArt(value) {
-  if (value === null || value === undefined || value === "") return null;
-  if (typeof value !== "string") throw new HttpError(400, "ASCII-изображение должно быть строкой", "INVALID_ASCII_ART");
-  const rows = value.split("\n");
-  if (rows.length > ASCII_ART_MAX_ROWS) {
-    throw new HttpError(400, `ASCII-изображение: не больше ${ASCII_ART_MAX_ROWS} строк`, "INVALID_ASCII_ART");
-  }
-  for (const row of rows) {
-    if (Array.from(row).length > ASCII_ART_MAX_COLUMNS) {
-      throw new HttpError(400, `ASCII-изображение: не больше ${ASCII_ART_MAX_COLUMNS} символов в строке`, "INVALID_ASCII_ART");
-    }
-  }
-  if (Array.from(value).length > ASCII_ART_MAX_LENGTH) {
-    throw new HttpError(400, `ASCII-изображение: не больше ${ASCII_ART_MAX_LENGTH} символов`, "INVALID_ASCII_ART");
-  }
-  let hasInk = false;
-  for (const char of value) {
-    const code = char.codePointAt(0);
-    // Управляющие символы (CR, TAB, NUL, ESC и пр.) запрещены; LF проверен
-    // разбиением выше и сюда не попадает — кроме него, допустимы только
-    // печатные символы и пробел.
-    // LF — единственный допустимый управляющий символ (перевод строки).
-    if (char !== "\n" && (code < 0x20 || code === 0x7F)) {
-      throw new HttpError(400, "ASCII-изображение содержит недопустимые символы", "INVALID_ASCII_ART");
-    }
-    if (char !== " " && char !== "\n") hasInk = true;
-  }
-  if (!hasInk) throw new HttpError(400, "ASCII-изображение пустое", "INVALID_ASCII_ART");
-  return value;
-}
+
 
 // Деньги копилки: целое положительное число. Дробное отклоняется явно:
 // Math.floor молча резал копейки (125.90 -> 125), незаметно меняя данные.
@@ -417,7 +382,7 @@ async function imdbSearch(rawQuery, env) {
 }
 
 // Карточка по tt-id через публичный suggest-эндпоинт (тот же CDN, что и
-// поиск: с egress Cloudflare он отвечает, а www.imdb.com — анти-бот страница
+// поиск: с внешнего egress он отвечает, а www.imdb.com — анти-бот страница
 // 202 без JSON-LD, HTML-скрейп из воркера не работает). Отдаёт название, год
 // и тип; рейтинга/жанра/длительности в этом ответе нет — их добирает OMDb.
 async function imdbSuggestTitle(imdbId) {
@@ -607,7 +572,7 @@ async function tmdbSeriesSeasons(env, imdbId) {
 // Карточка фильма: основной источник — OMDb с ключом OMDB_API_KEY (одним
 // ответом даёт название, год, тип, рейтинг, жанр и длительность); запасной —
 // публичный suggest-эндпоинт IMDb по tt-id (тот же CDN, что и поиск:
-// www.imdb.com с egress Cloudflare отдаёт анти-бот страницу 202 — скрейп
+// www.imdb.com с внешнего egress отдаёт анти-бот страницу 202 — скрейп
 // из воркера не работает). Без ключа или при сбое OMDb фильм добавляется
 // на данных suggest — с серой пилюлей «IMDb —»; 502 — только когда не
 // ответил ни один источник. Сверху TMDB (если задан TMDB_API_KEY) локализует
@@ -940,7 +905,7 @@ async function rateLimit(env, key, limit, windowSeconds = 60) {
   try {
     row = await upsert();
   } catch (error) {
-    // На чистой D1 таблица rate_limits может ещё не существовать (ensureSchema
+    // На чистой базе таблица rate_limits может ещё не существовать (ensureSchema
     // вызывается позже). Создаём минимальную схему и повторяем попытку,
     // чтобы защита от перебора секретов работала с первого запуска.
     const message = String(error?.message || error).toLowerCase();
@@ -1004,7 +969,7 @@ async function rateLimit(env, key, limit, windowSeconds = 60) {
 // в count, и COUNT(*) считал count=5 за одну попытку, ослабляя лимит после
 // обновления. У новых событий count=1, сумма эквивалентна их числу.
 // (RATE-PERF-01): LIKE 'jf:<id>:%' заменён индексируемым диапазоном
-// [jf:<id>:, jf:<id>;) — ':' и ';' соседние ASCII-коды, диапазон покрывает
+// [jf:<id>:, jf:<id>;) — ':' и ';' соседние коды символов, диапазон покрывает
 // все ключи пользователя и читается по первичному ключу без полного SCAN.
 // Истёкшие события вычищает DELETE rate_limits по expires_at: вероятностно
 // в rateLimit и детерминированно в cron (RATE-CLEAN-01).
@@ -1081,25 +1046,10 @@ async function createPair(env, user) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const code = hex(crypto.getRandomValues(new Uint8Array(4))).toUpperCase();
     try {
-      // Без транзакций: пара создаётся с RETURNING id, затем членство и
-      // привязка пользователя; при сбое уже созданное убирается, чтобы не
-      // осталось пары-сироты.
-      const createdPair = await env.DB.prepare(`INSERT INTO pairs(code,name1,user_a,started_at,timezone,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?) RETURNING id`).bind(code, user.display_name, user.tg_id, localDay(timezone), timezone, timestamp, timestamp).first();
-      try {
-        await env.DB.prepare(`INSERT INTO pair_members(tg_id,pair_id,role,joined_at) VALUES(?,?,'a',?)`)
-          .bind(user.tg_id, createdPair.id, timestamp).run();
-        // Новая пара — чистая совместная история: личные XP/серии обнуляем
-        // вместе с созданием (member_stats старой пары уже снят при выходе).
-        await env.DB.prepare(`UPDATE users SET pair_id=?,role='a',points=0,streak=0,best_streak=0,last_activity=NULL,updated_at=? WHERE tg_id=?`)
-          .bind(createdPair.id, timestamp, user.tg_id).run();
-      } catch (error) {
-        try {
-          await env.DB.prepare("DELETE FROM pair_members WHERE pair_id=?").bind(createdPair.id).run();
-          await env.DB.prepare("DELETE FROM pairs WHERE id=?").bind(createdPair.id).run();
-        } catch {}
-        throw error;
-      }
+      // Один INSERT pairs: триггер pairs_after_insert_sync атомарно создаёт
+      // членство владельца и сбрасывает личную статистику новой пары.
+      await env.DB.prepare(`INSERT INTO pairs(code,name1,user_a,started_at,timezone,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)`).bind(code, user.display_name, user.tg_id, localDay(timezone), timezone, timestamp, timestamp).run();
       return membership(env, user.tg_id);
     } catch (error) {
       const raced = await membership(env, user.tg_id);
@@ -1159,7 +1109,7 @@ async function joinPair(env, user, rawCode, requestUrl = null, ctx = null) {
     ? await env.DB.prepare("SELECT points,streak,best_streak,last_activity FROM member_stats WHERE pair_id=? AND tg_id=?")
       .bind(pair.id, user.tg_id).first()
     : null;
-  // Операторы членства условны на успех UPDATE pairs: D1 batch не
+  // Операторы членства условны на успех UPDATE pairs: атомарный batch не
   // откатывается при changes=0, и без EXISTS-проверки конкурентный вход
   // оставил бы pair_members/users.pair_id у пары с user_b=0 — «фантомное»
   // членство, которое ensureSchema-repair уже не починит.
@@ -1202,113 +1152,45 @@ async function joinPair(env, user, rawCode, requestUrl = null, ctx = null) {
 }
 
 async function leavePair(env, member, requestUrl, ctx = null) {
-  // Гонка двух одновременных выходов (репорт 2026-11-10): member — снимок,
-  // прочитанный до batch, и безусловные UPDATE по нему оставляли «зомби»-пару
-  // user_a=0/user_b=0, которую никто не может занять или удалить. Каждый
-  // оператор условен на состояние пары (EXISTS-гвард по снимку): при
-  // конкурентном изменении весь batch становится no-op, а по changes=0 парного
-  // оператора попытка повторяется со свежим membership(). Гвардированные
-  // операторы идут ДО парного (гварды должны видеть пар ещё не изменённым),
-  // парный — последним: его meta.changes и есть критерий «снимок был свеж».
+  // На Serverless нет транзакций. Выход применяется одной SQL-командой:
+  // UPDATE pairs для пары с партнёром (триггер pairs_after_leave_sync снимает
+  // членство, роль и статистику) или DELETE pairs для последнего участника
+  // (триггер pairs_after_delete_cleanup удаляет данные пары). Сбой команды
+  // оставляет пару нетронутой — повтор безопасен.
   for (let attempt = 0; attempt < 3; attempt++) {
     const timestamp = now();
     const partnerId = member.role === "a" ? member.user_b : member.user_a;
-    // Имя ушедшего для уведомления: display_name из users свежее, чем
-    // денормализованные name1/name2 в pairs.
     const leaverName = (member.role === "a" ? member.owner_name : member.partner_name)
       || (member.role === "a" ? member.name1 : member.name2)
       || "Партнёр";
-    const guardBinds = [member.id, member.user_a, member.user_b];
-    const guard = (sql, ...params) => env.DB.prepare(`${sql} AND EXISTS(SELECT 1 FROM pairs WHERE id=? AND user_a=? AND user_b=?)`)
-      .bind(...params, ...guardBinds);
-    const operations = [];
+    let applied = false;
     if (partnerId) {
-      // Снимок статистики уходящего за парой (member_stats): users.* описывает
-      // ТЕКУЩУЮ пару, поэтому перед выходом сохраняем её — возвращение по
-      // зарезервированному коду восстановит историю, а вход в новую пару
-      // начнёт её с нуля. Гвард EXISTS — как у остальных операторов: при
-      // устаревшем снимке member вставка не сработает и попытка повторится.
-      operations.push(guard(
-        `INSERT OR REPLACE INTO member_stats(pair_id,tg_id,points,streak,best_streak,last_activity,updated_at)
-         SELECT p.id,u.tg_id,u.points,u.streak,u.best_streak,u.last_activity,?
-         FROM pairs p JOIN users u ON u.tg_id=?
-         WHERE p.id=?`,
-        timestamp, member.tg_id, member.id));
-    }
-    // Отвязка ушедшего — первой: после DELETE/UPDATE pairs EXISTS-гвард был бы
-    // всегда ложен. Партнёрские записи — тоже до парного оператора.
-    operations.push(guard("UPDATE users SET pair_id=NULL,role='a',partner_custom_name=NULL,updated_at=? WHERE tg_id=?", timestamp, member.tg_id));
-    if (!partnerId) {
-      // Последний держатель покидает пространство: данные пары удаляются
-      // полностью, освобождая место в базе (восстановить пару по коду нельзя).
-      // Код остаётся в closed_codes: попытка входа по нему получит внятное
-      // «пространство закрыто» вместо «код не найден».
-      operations.push(
-        env.DB.prepare("INSERT OR IGNORE INTO closed_codes(code,closed_at) VALUES(?,?)")
-          .bind(clean(member.code).toUpperCase(), timestamp),
-        guard("DELETE FROM tasks WHERE pair_id=?", member.id),
-        guard("DELETE FROM dates WHERE pair_id=?", member.id),
-        guard("DELETE FROM memories WHERE pair_id=?", member.id),
-        guard("DELETE FROM wishes WHERE pair_id=?", member.id),
-        guard("DELETE FROM daily_rolls WHERE pair_id=?", member.id),
-        guard("DELETE FROM daily_completions WHERE pair_id=?", member.id),
-        guard("DELETE FROM pair_members WHERE pair_id=?", member.id),
-        guard("DELETE FROM member_stats WHERE pair_id=?", member.id),
-        // Все коллекции после 0016 тоже явно (страховка поверх FK CASCADE):
-        // quotes, places, trips, goals+goal_items, movies (вместе с
-        // unique-индексом не мешает), savings.
-        guard("DELETE FROM quotes WHERE pair_id=?", member.id),
-        guard("DELETE FROM places WHERE pair_id=?", member.id),
-        guard("DELETE FROM trips WHERE pair_id=?", member.id),
-        guard("DELETE FROM goal_items WHERE pair_id=?", member.id),
-        guard("DELETE FROM goals WHERE pair_id=?", member.id),
-        // Внуки явно, до родителей: movie_ratings/savings_deposits не имеют
-        // pair_id и держатся только на FK CASCADE — если enforcement выключен,
-        // после удаления movies/savings остались бы сироты.
-        guard("DELETE FROM movie_ratings WHERE movie_id IN (SELECT id FROM movies WHERE pair_id=?)", member.id),
-        guard("DELETE FROM savings_deposits WHERE saving_id IN (SELECT id FROM savings WHERE pair_id=?)", member.id),
-        guard("DELETE FROM movie_group_items WHERE pair_id=?", member.id),
-        guard("DELETE FROM movie_groups WHERE pair_id=?", member.id),
-        guard("DELETE FROM movies WHERE pair_id=?", member.id),
-        guard("DELETE FROM savings WHERE pair_id=?", member.id),
-        env.DB.prepare("DELETE FROM pairs WHERE id=? AND user_a=? AND user_b=?").bind(...guardBinds)
-      );
-    } else if (member.role === "a") {
-      operations.push(
-        guard("DELETE FROM pair_members WHERE tg_id=? AND pair_id=?", member.tg_id, member.id),
-        guard("UPDATE pair_members SET role='a' WHERE tg_id=? AND pair_id=?", partnerId, member.id),
-        // Личное имя партнёра оставшегося относилось к ушедшему — сбрасываем,
-        // иначе оно прилипнет к следующему присоединившемуся партнёру.
-        guard("UPDATE users SET role='a',partner_custom_name=NULL,updated_at=? WHERE tg_id=?", timestamp, partnerId)
-      );
-      // awaiting_return=1 + last_partner: партнёр вышел, пространство «в
-      // ожидании возвращения» — joinPair по этому флагу уведомит оставшегося,
-      // API заморозит контент, а войти по коду сможет только тот же аккаунт.
-      operations.push(env.DB.prepare(`UPDATE pairs SET user_a=user_b,name1=(SELECT display_name FROM users WHERE tg_id=?),
-        user_b=0,name2='',awaiting_return=1,last_partner=?,updated_at=? WHERE id=? AND user_a=? AND user_b=?`)
-        .bind(partnerId, member.tg_id, timestamp, member.id, ...guardBinds));
+      const result = member.role === "a"
+        ? await env.DB.prepare(`UPDATE pairs SET user_a=user_b,name1=(SELECT display_name FROM users WHERE tg_id=?),
+            user_b=0,name2='',awaiting_return=1,last_partner=?,updated_at=? WHERE id=? AND user_a=? AND user_b=?`)
+            .bind(partnerId, member.tg_id, timestamp, member.id, member.user_a, member.user_b).run()
+        : await env.DB.prepare("UPDATE pairs SET user_b=0,name2='',awaiting_return=1,last_partner=?,updated_at=? WHERE id=? AND user_a=? AND user_b=?")
+            .bind(member.tg_id, timestamp, member.id, member.user_a, member.user_b).run();
+      applied = Number(result?.meta?.changes || 0) > 0;
     } else {
-      operations.push(
-        // Оставшийся партнёр (владелец) тоже держал личное имя для ушедшего.
-        guard("UPDATE users SET partner_custom_name=NULL,updated_at=? WHERE tg_id=?", timestamp, partnerId),
-        guard("DELETE FROM pair_members WHERE tg_id=? AND pair_id=?", member.tg_id, member.id)
-      );
-      operations.push(env.DB.prepare("UPDATE pairs SET user_b=0,name2='',awaiting_return=1,last_partner=?,updated_at=? WHERE id=? AND user_a=? AND user_b=?")
-        .bind(member.tg_id, timestamp, member.id, ...guardBinds));
+      const result = await env.DB.prepare("DELETE FROM pairs WHERE id=? AND user_a=? AND user_b=?")
+        .bind(member.id, member.user_a, member.user_b).run();
+      applied = Number(result?.meta?.changes || 0) > 0;
+      if (applied) {
+        try {
+          await env.DB.prepare("INSERT OR IGNORE INTO closed_codes(code,closed_at) VALUES(?,?)")
+            .bind(clean(member.code).toUpperCase(), timestamp).run();
+        } catch (error) {
+          console.error("closed code write failed", error);
+        }
+      }
     }
-    const results = await env.DB.batch(operations);
-    const applied = (results?.[results.length - 1]?.meta?.changes || 0) > 0;
     if (!applied) {
-      // Снимок устарел: пара изменилась между membership() и batch. Перечитываем
-      // и пересчитываем ветку; три неудачи подряд — отдаём ошибку, состояние
-      // аномально нестабильно (практически недостижимо).
       if (attempt === 2) {
         throw new HttpError(409, "Не удалось выйти: состояние пространства изменилось. Попробуйте ещё раз.", "LEAVE_CONFLICT");
       }
       const fresh = await membership(env, member.tg_id);
       if (!fresh || fresh.id !== member.id) {
-        // Пользователь уже не участник (конкурентный выход/удаление применился):
-        // отвязываем его users-строку, если она ещё смотрит на эту пару.
         await env.DB.prepare("UPDATE users SET pair_id=NULL,role='a',partner_custom_name=NULL,updated_at=? WHERE tg_id=? AND pair_id=?")
           .bind(now(), member.tg_id, member.id).run();
         return;
@@ -1316,18 +1198,13 @@ async function leavePair(env, member, requestUrl, ctx = null) {
       member = fresh;
       continue;
     }
-    // Оставшийся партнёр узнаёт о выходе сообщением бота — иначе он просто
-    // однажды не находит партнёра в пространстве. Сбой Telegram не отменяет
-    // сам выход: запись в базе уже применена. Уведомление уходит через
-    // ctx.waitUntil: await на api.telegram.org (таймаут 12с + ретраи) растягивал
-    // ответ на «Выйти» до десятков секунд при деградации Telegram.
     if (partnerId) {
       const notify = openApp(env, partnerId, requestUrl,
-        `<b>${escapeHtml(leaverName)}</b> больше не в вашем пространстве.\n\n`
+        `<b>${escapeHtml(leaverName)}</b> больше не в вашем пространстве.
+
+`
         + "Общие планы, даты и воспоминания остались у вас. "
         + "Чтобы позвать партнёра снова, отправьте ему код приглашения.")
-        // Выход уже применён к базе: сбой уведомления не отменяет его,
-        // но пишем причину в логи (как и при входе).
         .catch((error) => console.error("leave notification failed", error));
       if (ctx?.waitUntil) ctx.waitUntil(notify);
       else await notify;
@@ -1810,11 +1687,18 @@ async function disbandGroupIfSingleton(env, pairId, groupId) {
     .bind(groupId, pairId).first();
   const count = Number(countRow?.n || 0);
   if (count >= 2) return false;
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?").bind(groupId, pairId),
-    env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pairId)
-  ]);
+  // movie_groups_after_delete_cleanup removes the remaining items in the
+  // same SQL command — no transaction is needed.
+  await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pairId).run();
   return true;
+}
+
+function isMissingPhotoSchemaError(error) {
+  return /no such column:\s*(?:m\.)?photo_id|no such table:\s*photos/i.test(String(error?.message || error));
+}
+
+function photoSchemaPendingError() {
+  return new HttpError(503, "Обновление базы ещё не завершено", "PHOTO_SCHEMA_PENDING");
 }
 
 async function state(env, userId) {
@@ -1839,8 +1723,16 @@ async function state(env, userId) {
     // владелец видит и свои личные, и общие, партнёр — только общие.
     // created_by нужен интерфейсу, чтобы показывать чекбокс приватности только автору.
     env.DB.prepare("SELECT id,title,day,time,recurs,monthly,is_private,created_by,kind,show_years,created_at FROM dates WHERE pair_id=? AND (is_private=0 OR created_by=?) AND kind='date'").bind(pair.id, user.tg_id).all(),
-    env.DB.prepare(`SELECT m.id,m.author_id,m.title,m.body,m.ascii_art,m.day,m.created_at,u.display_name FROM memories m
-      LEFT JOIN users u ON u.tg_id=m.author_id WHERE m.pair_id=? ORDER BY m.day DESC, m.created_at DESC, m.id DESC LIMIT ?`).bind(pair.id, STATE_RECENT_LIMIT).all(),
+    (async () => {
+      const sql = `SELECT m.id,m.author_id,m.title,m.body,m.photo_id,m.day,m.created_at,u.display_name FROM memories m
+        LEFT JOIN users u ON u.tg_id=m.author_id WHERE m.pair_id=? ORDER BY m.day DESC, m.created_at DESC, m.id DESC LIMIT ?`;
+      try {
+        return await env.DB.prepare(sql).bind(pair.id, STATE_RECENT_LIMIT).all();
+      } catch (error) {
+        if (!isMissingPhotoSchemaError(error)) throw error;
+        return await env.DB.prepare(sql.replace("m.photo_id", "NULL AS photo_id")).bind(pair.id, STATE_RECENT_LIMIT).all();
+      }
+    })(),
     env.DB.prepare(`SELECT w.id,w.body,w.owner_id,w.created_at,w.done_at,w.url,w.comment,w.is_private,w.shared_at,u.display_name FROM wishes w
       LEFT JOIN users u ON u.tg_id=w.owner_id WHERE w.pair_id=? AND w.done=0 AND w.is_private=0 ORDER BY w.created_at DESC, w.id DESC LIMIT ?`).bind(pair.id, STATE_ACTIVE_LIMIT).all(),
     env.DB.prepare(`SELECT w.id,w.body,w.owner_id,w.created_at,w.done_at,w.url,w.comment,w.is_private,w.shared_at,u.display_name FROM wishes w
@@ -1955,7 +1847,7 @@ async function state(env, userId) {
       place_pick: pair.place_pick_id || null,
       movie_pick: pair.movie_pick_id || null,
       partner_gender: partnerUser?.gender || null,
-      // bot_name убран: env.BOT_NAME в wrangler.jsonc не задан, поле всегда
+      // bot_name убран: env.BOT_NAME в runtime не задан, поле всегда
       // было «DuoPlan», клиент его не читает (использует только bot_username).
       bot_username: env.BOT_USERNAME || "duoplanbot"
     },
@@ -2053,7 +1945,7 @@ async function archivePage(env, pair, type, page, user = null) {
   const userId = user && typeof user === "object" ? user.tg_id : user;
   // Object.hasOwn, а не ARCHIVE_QUERIES[type]: имена из прототипа
   // ("constructor", "toString", "__proto__") дают truthy-функцию, проходят
-  // проверку и падают на config.sql уже внутри D1 — 500 вместо 400.
+  // проверку и падают на config.sql уже внутри базы — 500 вместо 400.
   if (!Object.hasOwn(ARCHIVE_QUERIES, type)) {
     throw new HttpError(400, "Неизвестный тип архива", "INVALID_ARCHIVE_TYPE");
   }
@@ -2079,12 +1971,18 @@ async function archivePage(env, pair, type, page, user = null) {
   }
   const offset = (config.active ? STATE_ACTIVE_LIMIT : STATE_RECENT_LIMIT) + page * ARCHIVE_PAGE_SIZE;
   // userScoped-запросы (done_tasks) содержат плейсхолдер created_by=? — биндим
-  // userId так же, как это делает COUNT ниже, иначе D1 отдаёт «not enough
+  // userId так же, как это делает COUNT ниже, иначе SQLite отдаёт «not enough
   // parameters» и архив «Завершённые» падает с 500 (репорт 2026-11-03, A-1).
   const bindArgs = config.userScoped
     ? [pair.id, userId, ARCHIVE_PAGE_SIZE + 1, offset]
     : [pair.id, ARCHIVE_PAGE_SIZE + 1, offset];
-  const rows = await env.DB.prepare(config.sql).bind(...bindArgs).all();
+  let rows;
+  try {
+    rows = await env.DB.prepare(config.sql).bind(...bindArgs).all();
+  } catch (error) {
+    if (type !== "memories" || !isMissingPhotoSchemaError(error)) throw error;
+    rows = await env.DB.prepare(config.sql.replace("m.photo_id", "NULL AS photo_id")).bind(...bindArgs).all();
+  }
   const results = rows.results || [];
   const shown = offset + Math.min(results.length, ARCHIVE_PAGE_SIZE);
   const totalRow = await env.DB.prepare(ARCHIVE_COUNT_SQL[type])
@@ -2125,10 +2023,13 @@ async function archivePage(env, pair, type, page, user = null) {
 // Лимит отсекает гигантские тела до парсинга: без него request.json() читал
 // бы сколько прислали, держа всё в памяти изолята (риск OOM до валидации).
 const MAX_BODY_BYTES = 1_000_000;
+// Фотография передаётся через JSON-мост в base64: 8 МБ бинарника — около
+// 10.7 МБ base64 плюс метаданные. Лимит поднимается только для /api/photos.
+const MAX_PHOTO_BODY_BYTES = 12 * 1024 * 1024;
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const declared = Number(request.headers.get("content-length") || 0);
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     throw new HttpError(413, "Тело запроса слишком большое", "PAYLOAD_TOO_LARGE");
   }
   // Читаем поток и считаем ФАКТИЧЕСКИЕ байты UTF-8: text.length — это
@@ -2146,7 +2047,7 @@ async function readJson(request) {
           const { done, value } = await reader.read();
           if (done) break;
           total += value.byteLength;
-          if (total > MAX_BODY_BYTES) {
+          if (total > maxBytes) {
             try { await reader.cancel(); } catch {}
             throw new HttpError(413, "Тело запроса слишком большое", "PAYLOAD_TOO_LARGE");
           }
@@ -2163,7 +2064,7 @@ async function readJson(request) {
       // Fallback для окружений без ReadableStream body (моки): после
       // request.text() меряем уже закодированные байты, а не code units.
       text = await request.text();
-      if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      if (new TextEncoder().encode(text).length > maxBytes) {
         throw new HttpError(413, "Тело запроса слишком большое", "PAYLOAD_TOO_LARGE");
       }
     }
@@ -2315,7 +2216,7 @@ async function itemRoute(env, pair, user, method, pathname, body) {
       goal_items: { title: { type: "string", maxLength: 180 } },
       tasks: { title: { type: "string", maxLength: 180 }, day: { type: "string" }, time: { type: "string" }, monthly: { type: "boolean" }, yearly: { type: "boolean" }, is_private: { type: "boolean" } },
       dates: { title: { type: "string", maxLength: 120 }, day: { type: "string" }, time: { type: "string" }, recurs: { type: "boolean" }, monthly: { type: "boolean" }, is_private: { type: "boolean" }, show_years: { type: "boolean" } },
-      memories: { body: { type: "string", maxLength: 2000 }, title: { type: "string", maxLength: 180 }, ascii_art: { type: "string" }, day: { type: "string" } },
+      memories: { body: { type: "string", maxLength: 2000 }, title: { type: "string", maxLength: 180 }, day: { type: "string" } },
       wishes: { body: { type: "string", maxLength: 300 }, url: { type: "string" }, comment: { type: "string", maxLength: 500 }, is_private: { type: "boolean" } },
       quotes: { body: { type: "string", maxLength: 600 }, source: { type: "string", maxLength: 120 } },
       places: { title: { type: "string", maxLength: 120 }, note: { type: "string", maxLength: 600 }, url: { type: "string" } },
@@ -2441,12 +2342,6 @@ async function itemRoute(env, pair, user, method, pathname, body) {
       }
       if (body.title !== undefined) {
         field("title", clean(body.title) || null);
-      }
-      // ascii_art — отдельный валидатор без trim(): пробелы в конце строк
-      // рисунка значимы. null/"" удаляют вложение, отсутствие поля его
-      // сохраняет (PATCH частичный).
-      if (body.ascii_art !== undefined) {
-        field("ascii_art", validateAsciiArt(body.ascii_art));
       }
       // PD-MEMORIES-001: пустая строка сохраняет прежний день (частичный
       // PATCH). Невалидная дата отклоняется optionalDay до UPDATE.
@@ -2617,7 +2512,7 @@ async function itemRoute(env, pair, user, method, pathname, body) {
     return true;
   }
   // POST-действия над записью. Обработчик возвращает либо true (ветка
-  // завершилась сама), либо результат D1 — тогда проверяем changes() на
+  // завершилась сама), либо результат базы — тогда проверяем changes() на
   // «запись уже в этом состоянии».
   // Посещение/поездка — совместные отметки с одинаковой механикой:
   // ставит любой партнёр, *_by нужен только для подписи «кто отметил».
@@ -2683,17 +2578,31 @@ async function itemRoute(env, pair, user, method, pathname, body) {
       // без голоса, и RAofP считался бы по одному партнёру.
       if (action === "watched") {
         const rating = movieRatingValue(body.rating);
-        await env.DB.batch([
-          env.DB.prepare(`INSERT INTO movie_ratings(movie_id,tg_id,rating,created_at,updated_at) VALUES(?,?,?,?,?)
-            ON CONFLICT(movie_id,tg_id) DO UPDATE SET rating=excluded.rating, updated_at=excluded.updated_at`)
-            .bind(id, user.tg_id, rating, stamp, stamp),
+        const previousRating = await env.DB.prepare("SELECT rating,created_at,updated_at FROM movie_ratings WHERE movie_id=? AND tg_id=?")
+          .bind(id, user.tg_id).first();
+        await env.DB.prepare(`INSERT INTO movie_ratings(movie_id,tg_id,rating,created_at,updated_at) VALUES(?,?,?,?,?)
+          ON CONFLICT(movie_id,tg_id) DO UPDATE SET rating=excluded.rating, updated_at=excluded.updated_at`)
+          .bind(id, user.tg_id, rating, stamp, stamp).run();
+        try {
           // Первого отметившего не перезаписываем: повторный вызов (двойной
           // тап, гонка с партнёром) лишь обновляет его оценку.
-          env.DB.prepare("UPDATE movies SET watched=1,watched_at=COALESCE(watched_at,?),watched_by=COALESCE(watched_by,?),resume_position=NULL WHERE id=? AND pair_id=?")
-            .bind(stamp, user.tg_id, id, pair.id)
-        ]);
+          await env.DB.prepare("UPDATE movies SET watched=1,watched_at=COALESCE(watched_at,?),watched_by=COALESCE(watched_by,?),resume_position=NULL WHERE id=? AND pair_id=?")
+            .bind(stamp, user.tg_id, id, pair.id).run();
+        } catch (error) {
+          // Второй шаг сорвался — возвращаем прежнюю оценку, чтобы не
+          // осталось «просмотрено без голоса»/чужого голоса.
+          try {
+            if (previousRating) {
+              await env.DB.prepare("UPDATE movie_ratings SET rating=?, created_at=?, updated_at=? WHERE movie_id=? AND tg_id=?")
+                .bind(previousRating.rating, previousRating.created_at, previousRating.updated_at, id, user.tg_id).run();
+            } else {
+              await env.DB.prepare("DELETE FROM movie_ratings WHERE movie_id=? AND tg_id=?").bind(id, user.tg_id).run();
+            }
+          } catch {}
+          throw error;
+        }
         // Просмотренный фильм выбывает из рандома — «Вам выпало» снимается
-        // у обоих участников (отдельно от batch: не критично к транзакции).
+        // у обоих участников (отдельная команда).
         await env.DB.prepare("UPDATE pairs SET movie_pick_id=NULL,updated_at=? WHERE id=? AND movie_pick_id=?")
           .bind(stamp, pair.id, id).run();
         return true;
@@ -2730,16 +2639,27 @@ async function itemRoute(env, pair, user, method, pathname, body) {
       // Возврат в «Хотим посмотреть» сбрасывает оценки: после повторного
       // просмотра RAofP должен собираться заново, а не показывать старые голоса.
       if (Number(movie.watched) !== 1) throw new HttpError(409, "Запись уже в этом состоянии", "NO_CHANGE");
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM movie_ratings WHERE movie_id=?").bind(id),
-        env.DB.prepare("UPDATE movies SET watched=0,watched_at=NULL,watched_by=NULL WHERE id=? AND pair_id=?")
-          .bind(id, pair.id)
-      ]);
+      const previousRatings = (await env.DB.prepare("SELECT tg_id,rating,created_at,updated_at FROM movie_ratings WHERE movie_id=?")
+        .bind(id).all()).results || [];
+      await env.DB.prepare("DELETE FROM movie_ratings WHERE movie_id=?").bind(id).run();
+      try {
+        const updated = await env.DB.prepare("UPDATE movies SET watched=0,watched_at=NULL,watched_by=NULL WHERE id=? AND pair_id=?")
+          .bind(id, pair.id).run();
+        if (!Number(updated?.meta?.changes || 0)) throw new HttpError(409, "Запись уже в этом состоянии", "NO_CHANGE");
+      } catch (error) {
+        try {
+          for (const r of previousRatings) {
+            await env.DB.prepare("INSERT OR REPLACE INTO movie_ratings(movie_id,tg_id,rating,created_at,updated_at) VALUES(?,?,?,?,?)")
+              .bind(id, r.tg_id, r.rating, r.created_at, r.updated_at).run();
+          }
+        } catch {}
+        throw error;
+      }
       return true;
     },
     async savings() {
-      // Пополнение: запись в историю и прирост collected — одна транзакция
-      // (batch), чтобы сумма никогда не разошлась с историей.
+      // Пополнение: запись в историю и прирост collected — одна SQL-команда,
+      // атомарная через триггеры savings_deposits_*.
       if (action !== "deposit") throw new HttpError(404, "Действие недоступно", "NOT_FOUND");
       validateSchema(body, { amount: { type: "number", required: true, errorCode: "INVALID_AMOUNT" } });
       const amount = moneyAmount(body.amount, "Сумма");
@@ -2815,6 +2735,94 @@ function ownerIds(env) {
   return ids;
 }
 
+
+const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+const PHOTO_TYPES = {
+  "image/jpeg": { ext: ["jpg", "jpeg"], canonical: "jpg" },
+  "image/png": { ext: ["png"], canonical: "png" },
+  "image/webp": { ext: ["webp"], canonical: "webp" },
+  "image/gif": { ext: ["gif"], canonical: "gif" },
+  "image/heic": { ext: ["heic", "heif"], canonical: "heic" },
+  "image/heif": { ext: ["heic", "heif"], canonical: "heif" },
+};
+
+function bytesStartWith(bytes, signature, offset = 0) {
+  if (bytes.length < offset + signature.length) return false;
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[offset + i] !== signature[i]) return false;
+  }
+  return true;
+}
+
+function bytesText(bytes, start, length) {
+  let out = "";
+  for (let i = start; i < start + length && i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
+function detectPhotoType(bytes) {
+  if (bytesStartWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (bytesStartWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || bytesStartWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return "image/gif";
+  if (bytesStartWith(bytes, [0x52, 0x49, 0x46, 0x46]) && bytesText(bytes, 8, 4) === "WEBP") return "image/webp";
+  if (bytesText(bytes, 4, 4) === "ftyp") {
+    const brand = bytesText(bytes, 8, 4);
+    if (["heic", "heix", "hevc", "hevx"].includes(brand)) return "image/heic";
+    if (["heif", "mif1", "msf1"].includes(brand)) return "image/heif";
+  }
+  return null;
+}
+
+function decodeBase64(value) {
+  const text = String(value || "").replace(/\s+/g, "");
+  if (!text) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
+  let binary;
+  try {
+    binary = atob(text);
+  } catch {
+    throw new HttpError(400, "Повреждённые данные файла", "INVALID_PHOTO_DATA");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function photoFilename(value) {
+  const raw = String(value || "").replace(/[\u0000-\u001f\u007f]/g, "").split(/[\\/]/).pop().trim();
+  if (!raw) throw new HttpError(400, "Укажите имя файла", "PHOTO_NAME_REQUIRED");
+  if (raw.length > 255) throw new HttpError(400, "Имя файла слишком длинное", "PHOTO_NAME_TOO_LONG");
+  return raw;
+}
+
+function photoExtension(filename) {
+  const index = filename.lastIndexOf(".");
+  return index > 0 ? filename.slice(index + 1).toLowerCase() : "";
+}
+
+async function photoRecord(env, id) {
+  try {
+    return await env.DB.prepare("SELECT id,pair_id,owner_id,entity_type,entity_id,filename,extension,mime_type,size,sha256,data,created_at FROM photos WHERE id=?")
+      .bind(id).first();
+  } catch (error) {
+    if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+    throw error;
+  }
+}
+
 async function api(request, env, url, ctx = null) {
   if (!env.DB) throw new HttpError(503, "База данных ещё не подключена", "DB_UNAVAILABLE");
   const initData = request.headers.get("x-telegram-init-data");
@@ -2829,7 +2837,7 @@ async function api(request, env, url, ctx = null) {
   // Лимит проверяем ДО записи пользователя: иначе флуд всё равно создаёт
   // строки в users, а rate limit срабатывает только после (репорт 2026-10-29).
   const ownerIdList = ownerIds(env);
-  // PRIVATE_BOT — несекретный флаг в wrangler vars: без него пустой OWNER_IDS
+  // PRIVATE_BOT — несекретный runtime-флаг: без него пустой OWNER_IDS
   // по-прежнему открывает бот (локальная разработка); с ним — fail closed.
   if (String(env?.PRIVATE_BOT || "") === "true" && !ownerIdList.length) {
     throw new HttpError(503, "Приватный бот настроен без OWNER_IDS — задайте переменную окружения", "PRIVATE_BOT_MISCONFIGURED");
@@ -2847,6 +2855,13 @@ async function api(request, env, url, ctx = null) {
   await rateLimit(env, `u:${tgUser.id}`, 240, 60);
   const user = await ensureUser(env, tgUser, timezone);
 
+  if (["POST", "PATCH", "DELETE"].includes(request.method)) {
+    const maintenanceStmt = env.DB.prepare("SELECT value FROM app_meta WHERE key='maintenance_triggers'");
+    const maintenance = typeof maintenanceStmt?.first === "function" ? await maintenanceStmt.first() : null;
+    if (maintenance?.value === "1") {
+      throw new HttpError(503, "Идёт обновление правил базы данных. Попробуйте через минуту.", "TRIGGER_MAINTENANCE");
+    }
+  }
   if (request.method === "GET" && url.pathname === "/api/state") {
     const t0 = Date.now();
     const result = await state(env, user.tg_id);
@@ -2862,7 +2877,107 @@ async function api(request, env, url, ctx = null) {
     return json(result);
   }
 
-  const body = ["POST", "PATCH"].includes(request.method) ? await readJson(request) : {};
+  const body = ["POST", "PATCH"].includes(request.method)
+    ? await readJson(request, url.pathname === "/api/photos" ? 12 * 1024 * 1024 : 1_000_000)
+    : {};
+  const photoMatch = url.pathname.match(/^\/api\/photos\/(\d+)$/);
+  if (photoMatch) {
+    const photoId = Number(photoMatch[1]);
+    const pair = await membership(env, user.tg_id);
+    if (request.method === "GET") {
+      const photo = await photoRecord(env, photoId);
+      if (!photo) throw new HttpError(404, "Фотография не найдена", "PHOTO_NOT_FOUND");
+      const samePair = pair && Number(photo.pair_id) === Number(pair.id);
+      if (!samePair && Number(photo.owner_id) !== Number(user.tg_id)) {
+        throw new HttpError(404, "Фотография не найдена", "PHOTO_NOT_FOUND");
+      }
+      const bytes = photo.data instanceof Uint8Array ? photo.data : new Uint8Array(photo.data || []);
+      return json({
+        id: Number(photo.id),
+        entity_type: photo.entity_type,
+        entity_id: Number(photo.entity_id),
+        filename: photo.filename,
+        extension: photo.extension,
+        mime_type: photo.mime_type,
+        size: Number(photo.size),
+        sha256: photo.sha256,
+        created_at: Number(photo.created_at),
+        data_base64: bytesToBase64(bytes),
+      });
+    }
+    if (request.method === "DELETE") {
+      const photo = await photoRecord(env, photoId);
+      if (!photo || Number(photo.owner_id) !== Number(user.tg_id)) {
+        throw new HttpError(404, "Фотография не найдена", "PHOTO_NOT_FOUND");
+      }
+      await env.DB.prepare("UPDATE memories SET photo_id=NULL WHERE photo_id=?").bind(photoId).run();
+      await env.DB.prepare("DELETE FROM photos WHERE id=?").bind(photoId).run();
+      return json(await state(env, user.tg_id));
+    }
+    throw new HttpError(405, "Метод не поддерживается", "METHOD_NOT_ALLOWED");
+  }
+  if (request.method === "POST" && url.pathname === "/api/photos") {
+    const pair = await membership(env, user.tg_id);
+    if (!pair) throw new HttpError(400, "Фотографии живут в пространстве пары — сначала добавьте партнёра", "NO_PAIR");
+    validateSchema(body, {
+      entity_type: { type: "string" },
+      entity_id: { type: "number", required: true },
+      filename: { type: "string", required: true },
+      mime_type: { type: "string", required: true },
+      data_base64: { type: "string", required: true },
+    });
+    const entityType = body.entity_type === undefined ? "memory" : String(body.entity_type);
+    if (entityType !== "memory") throw new HttpError(400, "Неизвестный тип сущности", "INVALID_PHOTO_ENTITY");
+    const entityId = Number(body.entity_id);
+    let memory;
+    try {
+      memory = await env.DB.prepare("SELECT id,photo_id FROM memories WHERE id=? AND pair_id=?")
+        .bind(entityId, pair.id).first();
+    } catch (error) {
+      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+      throw error;
+    }
+    if (!memory) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+    const filename = photoFilename(body.filename);
+    const declaredMime = String(body.mime_type || "").toLowerCase();
+    if (!PHOTO_TYPES[declaredMime]) throw new HttpError(415, "Этот формат изображения не поддерживается", "PHOTO_TYPE_UNSUPPORTED");
+    const bytes = decodeBase64(body.data_base64);
+    if (!bytes.length) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
+    if (bytes.length > MAX_PHOTO_BYTES) throw new HttpError(413, "Файл больше 8 МБ", "PHOTO_TOO_LARGE");
+    const detected = detectPhotoType(bytes);
+    if (!detected) throw new HttpError(415, "Содержимое файла не является поддерживаемым изображением", "PHOTO_TYPE_UNSUPPORTED");
+    const declaredFamily = declaredMime === "image/heif" ? "image/heic" : declaredMime;
+    const detectedFamily = detected === "image/heif" ? "image/heic" : detected;
+    if (declaredFamily !== detectedFamily) {
+      throw new HttpError(400, "Тип файла не соответствует содержимому", "PHOTO_TYPE_MISMATCH");
+    }
+    const extension = photoExtension(filename);
+    if (!extension || !PHOTO_TYPES[declaredMime].ext.includes(extension)) {
+      throw new HttpError(400, "Расширение файла не соответствует изображению", "PHOTO_EXTENSION_MISMATCH");
+    }
+    const digest = await sha256Hex(bytes);
+    let inserted;
+    try {
+      inserted = await env.DB.prepare("INSERT INTO photos(pair_id,owner_id,entity_type,entity_id,filename,extension,mime_type,size,sha256,data,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id")
+        .bind(pair.id, user.tg_id, entityType, entityId, filename, extension, declaredMime, bytes.length, digest, bytes, now()).first();
+    } catch (error) {
+      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+      throw error;
+    }
+    const photoId = Number(inserted?.id);
+    if (!photoId) throw new HttpError(500, "Не удалось сохранить фотографию", "PHOTO_SAVE_FAILED");
+    try {
+      await env.DB.prepare("UPDATE memories SET photo_id=? WHERE id=? AND pair_id=?").bind(photoId, entityId, pair.id).run();
+    } catch (error) {
+      await env.DB.prepare("DELETE FROM photos WHERE id=?").bind(photoId).run().catch((cleanupError) => console.error("photo cleanup failed", cleanupError));
+      throw error;
+    }
+    const previousId = Number(memory.photo_id || 0);
+    if (previousId && previousId !== photoId) {
+      await env.DB.prepare("DELETE FROM photos WHERE id=?").bind(previousId).run().catch((cleanupError) => console.error("photo cleanup failed", cleanupError));
+    }
+    return json({ ...(await state(env, user.tg_id)), photo: { id: photoId, filename, extension, mime_type: declaredMime, size: bytes.length, sha256: digest } });
+  }
   if (request.method === "POST" && url.pathname === "/api/pair/create") {
     await createPair(env, user);
     return json(await state(env, user.tg_id));
@@ -2900,10 +3015,8 @@ async function api(request, env, url, ctx = null) {
       }
       await contactWriteRetry(async () => {
         if (id) {
-          // Замена атомарна: UPDATE полей и DELETE/INSERT номеров — один batch
-          // (D1 исполняет его единой транзакцией). EXISTS-страховка в дочерних
-          // запросах: при чужом/несуществующем контакте номера не трогаются,
-          // а meta.changes родительского UPDATE даёт честный 404 (CONTACT-TXN-01).
+          // Замена без транзакции: прежние поля и номера сохраняются снимком
+          // и восстанавливаются при сбое (см. ниже).
           // Без транзакций: сначала проверяем владение, затем UPDATE полей и
           // замена номеров; при сбое возвращаем прежние поля и телефоны.
           const previous = await env.DB.prepare("SELECT name, surname, comment, updated_at FROM contacts WHERE id=? AND pair_id=? AND owner_id=?")
@@ -2933,11 +3046,9 @@ async function api(request, env, url, ctx = null) {
             throw error;
           }
         } else {
-          // Создание целиком одним batch: родитель и номера — одна
-          // транзакция D1, частичного состояния не бывает (CONTACT-TXN-02).
-          // id задаём сами — случайный в пределах 2^40; коллизия почти
-          // исключена, а при совпадении UNIQUE constraint откатит весь batch.
-          // На повторе contactWriteRetry id генерируется заново.
+          // Создание последовательное: родитель, затем номера; при сбое
+          // созданные строки удаляются. id — случайный в пределах 2^40,
+          // коллизия почти исключена, а на повторе id генерируется заново.
           const newId = contactNewId();
           await env.DB.prepare("INSERT INTO contacts(id, pair_id, owner_id, name, surname, comment, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)")
             .bind(newId, pair.id, user.tg_id, name, surname, comment, stamp, stamp).run();
@@ -2960,9 +3071,8 @@ async function api(request, env, url, ctx = null) {
     if (request.method === "POST" && url.pathname === "/api/contacts/delete") {
       const id = Number(body.id);
       if (!Number.isInteger(id)) throw new HttpError(400, "Проверьте контакт", "INVALID_ID");
-      // Удаление атомарно: сначала номера (под EXISTS — чужой контакт их
-      // не потеряет), затем сам контакт. Один batch — либо всё, либо
-      // ничего; ошибки «после факта» не бывает (CONTACT-TXN-01).
+      // Удаление последовательное: сначала сам контакт (его отсутствие даёт
+      // 404), затем номера; при сбое повтор безопасен.
       const removedContact = await contactWriteRetry(async () => {
         const removed = await env.DB.prepare("DELETE FROM contacts WHERE id=? AND pair_id=? AND owner_id=?")
           .bind(id, pair.id, user.tg_id).run();
@@ -3209,13 +3319,18 @@ async function api(request, env, url, ctx = null) {
       ];
       const overlap = cyclePeriodsOverlapError(merged);
       if (overlap) throw new HttpError(409, "Месячные пересекаются с уже отмеченными", overlap);
-      const statements = plan.items.map(p =>
-        env.DB.prepare(`INSERT INTO cycle_periods(tg_id,start_date,end_date,end_unknown,created_at,updated_at) VALUES(?,?,?,?,?,?)
-          ON CONFLICT(tg_id,start_date) DO NOTHING`)
-          .bind(user.tg_id, p.start, p.end, p.end_unknown, stamp, stamp)
-      );
-      const results = statements.length ? await env.DB.batch(statements) : [];
-      const inserted = results.reduce((n, r) => n + (r.meta?.changes || 0), 0);
+      let inserted = 0;
+      for (const p of plan.items) {
+        try {
+          const result = await env.DB.prepare(`INSERT INTO cycle_periods(tg_id,start_date,end_date,end_unknown,created_at,updated_at) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(tg_id,start_date) DO NOTHING`)
+            .bind(user.tg_id, p.start, p.end, p.end_unknown, stamp, stamp).run();
+          inserted += Number(result?.meta?.changes || 0);
+        } catch (error) {
+          if (String(error?.message || "").includes("PERIOD_OVERLAP")) throw new HttpError(409, "Месячные пересекаются с уже отмеченными", "PERIOD_OVERLAP");
+          throw error;
+        }
+      }
       const state = await cycleState(env, user.tg_id, timezone);
       return json({ ...state, periods_imported: inserted, periods_skipped: plan.items.length - inserted });
     }
@@ -3481,14 +3596,16 @@ async function api(request, env, url, ctx = null) {
     // Двойное подтверждение: в UI (два шага) и в запросе (confirm: "DELETE").
     if (request.method === "POST" && url.pathname === "/api/cycle/delete") {
       if (body.confirm !== "DELETE") throw new HttpError(400, "Подтвердите удаление", "CONFIRM_REQUIRED");
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM cycle_logs WHERE tg_id=?").bind(user.tg_id),
-        env.DB.prepare("DELETE FROM cycle_periods WHERE tg_id=?").bind(user.tg_id),
-        env.DB.prepare("DELETE FROM cycle_med_logs WHERE tg_id=?").bind(user.tg_id),
-        env.DB.prepare("DELETE FROM cycle_meds WHERE tg_id=?").bind(user.tg_id),
-        env.DB.prepare("DELETE FROM cycle_measurements WHERE tg_id=?").bind(user.tg_id),
-        env.DB.prepare("UPDATE cycle_profiles SET avg_cycle_length=28, avg_period_length=5, cycle_length_known=0, share_enabled=0, share_level='phases', share_sex=0, share_mood=0, share_sleep=0, share_bbt=0, share_confirmed=0, context=NULL, notify_enabled=0, notify_period=1, notify_ovulation=1, notify_fertile=1, notify_delay=1, notify_period_days=2, notify_delay_days=3, notify_diary=0, share_notify=1, updated_at=? WHERE tg_id=?").bind(stamp, user.tg_id)
-      ]);
+      // Приватность важнее порядка удаления: сначала гарантированно
+      // выключаем шаринг и уведомления, чтобы сбой на следующих шагах не
+      // оставил партнёру доступ к личным данным.
+      await env.DB.prepare("UPDATE cycle_profiles SET share_enabled=0, share_level='phases', share_sex=0, share_mood=0, share_sleep=0, share_bbt=0, share_confirmed=0, share_notify=0, context=NULL, notify_enabled=0, notify_period=0, notify_ovulation=0, notify_fertile=0, notify_delay=0, notify_diary=0, updated_at=? WHERE tg_id=?")
+        .bind(stamp, user.tg_id).run();
+      for (const table of ["cycle_logs", "cycle_periods", "cycle_med_logs", "cycle_meds", "cycle_measurements"]) {
+        await env.DB.prepare(`DELETE FROM ${table} WHERE tg_id=?`).bind(user.tg_id).run();
+      }
+      // Окончательный сброс настроек — последним запросом.
+      await env.DB.prepare("UPDATE cycle_profiles SET avg_cycle_length=28, avg_period_length=5, cycle_length_known=0, share_enabled=0, share_level='phases', share_sex=0, share_mood=0, share_sleep=0, share_bbt=0, share_confirmed=0, context=NULL, notify_enabled=0, notify_period=1, notify_ovulation=1, notify_fertile=1, notify_delay=1, notify_period_days=2, notify_delay_days=3, notify_diary=0, share_notify=0, updated_at=? WHERE tg_id=?").bind(stamp, user.tg_id).run();
       return json(await cycleState(env, user.tg_id, timezone));
     }
     // Мастер настройки: одна запись, после неё onboarded=1. Повторно не проходит.
@@ -3558,7 +3675,7 @@ async function api(request, env, url, ctx = null) {
         }
       }
       await profileStatement.run();
-      const imported = periodResults.filter((r) => Number(r.meta?.changes) > 0).length;
+      const imported = periodResults.slice(1).filter((r) => Number(r.meta?.changes) > 0).length;
       const state = await cycleState(env, user.tg_id, timezone);
       return json({ ...state, previous_imported: imported, previous_skipped: plan.previous.length - imported });
     }
@@ -4004,7 +4121,7 @@ async function api(request, env, url, ctx = null) {
   //
   // Вспомогательные сборщики секций, которым мало одной строки SQL.
   // История взносов одной пачкой: Map(saving_id → [взносы]). Отдельный
-  // запрос на каждую копилку дал бы N+1 при десятках копилок. D1 разрешает
+  // запрос на каждую копилку дал бы N+1 при десятках копилок. Serverless SQLite разрешает
   // не больше 100 bound-параметров на запрос, поэтому id идут порциями.
   async function savingDepositsById(ids) {
     const map = new Map();
@@ -4079,8 +4196,16 @@ async function api(request, env, url, ctx = null) {
         counts[key] = payload[key].length;
         continue;
       }
-      const rows = (await env.DB.prepare(EXPORT_SQL[key](scope))
-        .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
+      let query = EXPORT_SQL[key](scope);
+      let rows;
+      try {
+        rows = (await env.DB.prepare(query)
+          .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
+      } catch (error) {
+        if (key !== "memories" || !isMissingPhotoSchemaError(error)) throw error;
+        rows = (await env.DB.prepare(query.replace("m.photo_id", "NULL AS photo_id"))
+          .bind(...exportSectionBinds(key, scope, pair.id, user.tg_id)).all()).results || [];
+      }
       payload[key] = rows.map(EXPORT_ROW_MAPPERS[key]);
       counts[key] = rows.length;
     }
@@ -4097,7 +4222,8 @@ async function api(request, env, url, ctx = null) {
     const form = {
       chat_id: String(user.tg_id),
       caption: `Экспорт данных — ${summary}.`,
-      document: new InputFile(new TextEncoder().encode(JSON.stringify(buildExportEnvelope(APP_VERSION, payload))), "Экспорт.json", { type: "application/json" })
+      document: new InputFile(new TextEncoder().encode(JSON.stringify(buildExportEnvelope(APP_VERSION, payload))), "Экспорт.json", { type: "application/json" }),
+      get(key) { return this[key] ?? null; }
     };
     try {
       await telegramForm(env, "sendDocument", form);
@@ -4382,12 +4508,11 @@ async function api(request, env, url, ctx = null) {
       for (const row of requested.memories) {
         const bodyText = rowText(row, "body", { label: "Текст записи", max: 2000, required: true });
         const title = rowText(row, "title", { label: "Заголовок записи", max: 180 });
-        const art = validateAsciiArt(row?.ascii_art ?? null);
         const day = rowDate(row, "day");
         work.push({
           section: "memories",
-          sql: "INSERT INTO memories(pair_id,author_id,title,body,ascii_art,day,created_at) VALUES(?,?,?,?,?,?,?)",
-          binds: [pair.id, user.tg_id, title, bodyText, art, day, rowStamp(row)]
+          sql: "INSERT INTO memories(pair_id,author_id,title,body,day,created_at) VALUES(?,?,?,?,?,?)",
+          binds: [pair.id, user.tg_id, title, bodyText, day, rowStamp(row)]
         });
       }
     }
@@ -4604,23 +4729,34 @@ async function api(request, env, url, ctx = null) {
       }
     }
 
-    // --- проход 2: один атомарный batch на весь импорт (B14) ---
-    // Все связи внутри файла разрешены до записи. D1 не даёт использовать
-    // last_row_id предыдущей операции внутри batch, поэтому зависимые ID
-    // резервируются заранее из MAX(id) каждой таблицы. Ошибка любого
-    // statement откатывает весь batch — частично импортированных секций нет.
+    // --- проход 2: последовательный импорт (без транзакции) ---
+    // Все связи внутри файла разрешены до записи. Зависимые ID резервируются
+    // заранее из MAX(id), потому что last_row_id между командами не работает.
+    // При сбое строки, появившиеся после rowid-baseline, удаляются.
     const counts = {};
     const skipped = {};
     const statements = [];
     const addStatement = (sql, binds, meta = {}) => {
-      statements.push({ statement: env.DB.prepare(sql).bind(...binds), ...meta });
+      const isInsert = /^\s*INSERT\b/i.test(sql);
+      const match = /^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+"?(\w+)"?/i.exec(sql);
+      const finalSql = isInsert && !/RETURNING\b/i.test(sql) ? `${sql} RETURNING rowid AS rowid` : sql;
+      statements.push({ statement: env.DB.prepare(finalSql).bind(...binds), table: match ? match[1] : null, isInsert, ...meta });
       return statements.length - 1;
     };
     const allocateIds = async (table, count) => {
       if (!count) return [];
-      const head = await env.DB.prepare(`SELECT COALESCE(MAX(id),0) AS max FROM ${table}`).first();
-      const base = Number(head?.max) || 0;
-      return Array.from({ length: count }, (_, i) => base + i + 1);
+      const ids = [];
+      const seen = new Set();
+      while (ids.length < count) {
+        const words = crypto.getRandomValues(new Uint32Array(2));
+        const candidate = 1 + Math.floor(((words[0] * 65536) + (words[1] & 0xffff)) % 9007199254740991);
+        if (seen.has(candidate)) continue;
+        const exists = await env.DB.prepare(`SELECT 1 AS found FROM ${table} WHERE id=?`).bind(candidate).first();
+        if (exists) continue;
+        seen.add(candidate);
+        ids.push(candidate);
+      }
+      return ids;
     };
 
     const savingItems = work.filter((entry) => entry.kind === "saving");
@@ -4788,11 +4924,34 @@ async function api(request, env, url, ctx = null) {
         { section: item.section, counted: true, ignore: true });
     }
 
-    // Один вызов batch = одна транзакция. answers разбираются только после
-    // успешной фиксации: при ошибке ни одна секция не останется записанной.
-    const results = statements.length
-      ? await env.DB.batch(statements.map((entry) => entry.statement))
-      : [];
+    // На Serverless нет многокомандной транзакции: команды выполняются по
+    // очереди. Успешно вставленные строки фиксируются по реальному первичному
+    // ключу (RETURNING rowid); при сбое удаляются только они — параллельные
+    // пользовательские записи и чужие данные не затрагиваются.
+    const insertedRows = [];
+    const results = [];
+    try {
+      for (const entry of statements) {
+        const result = await entry.statement.run();
+        results.push(result);
+        if (entry.isInsert && entry.table) {
+          for (const row of (result?.results || [])) {
+            if (row && row.rowid !== undefined && row.rowid !== null) {
+              insertedRows.push({ table: entry.table, rowid: row.rowid });
+            }
+          }
+        }
+      }
+    } catch (error) {
+      for (const { table, rowid } of [...insertedRows].reverse()) {
+        try {
+          await env.DB.prepare(`DELETE FROM "${table}" WHERE rowid = ?`).bind(rowid).run();
+        } catch (cleanupError) {
+          console.error("import rollback failed", table, String(cleanupError?.message || cleanupError));
+        }
+      }
+      throw error;
+    }
     const deletedGroups = new Set();
     for (const [index, entry] of statements.entries()) {
       if (entry.cleanupGroup && Number(results[index]?.meta?.changes) > 0) deletedGroups.add(entry.cleanupGroup);
@@ -4857,17 +5016,16 @@ async function api(request, env, url, ctx = null) {
     return json(await state(env, user.tg_id));
   }
   if (request.method === "POST" && url.pathname === "/api/memories") {
-    validateSchema(body, { body: { type: "string", required: true, maxLength: 2000 }, title: { type: "string", maxLength: 180 }, ascii_art: { type: "string" }, day: { type: "string" } });
+    validateSchema(body, { body: { type: "string", required: true, maxLength: 2000 }, title: { type: "string", maxLength: 180 }, day: { type: "string" } });
     const text = textField(body, "body", 2000, "Воспоминание");
     // Заголовок и дата необязательны: без day используется сегодня по поясу
-    // пары (как раньше). ascii_art валидируется отдельно, без trim.
+    // пары (как раньше).
     const title = clean(body.title) || null;
-    const asciiArt = validateAsciiArt(body.ascii_art);
     const day = body.day === undefined ? localDay(pair.timezone) : optionalDay(body.day);
     const memoryDay = day || localDay(pair.timezone);
-    await env.DB.prepare("INSERT INTO memories(pair_id,author_id,title,body,ascii_art,day,created_at) VALUES(?,?,?,?,?,?,?)")
-      .bind(pair.id, user.tg_id, title, text, asciiArt, memoryDay, now()).run();
-    return json(await state(env, user.tg_id));
+    const inserted = await env.DB.prepare("INSERT INTO memories(pair_id,author_id,title,body,day,created_at) VALUES(?,?,?,?,?,?)")
+      .bind(pair.id, user.tg_id, title, text, memoryDay, now()).run();
+    return json({ ...(await state(env, user.tg_id)), memory_id: Number(inserted?.meta?.last_row_id) || 0 });
   }
   if (request.method === "POST" && url.pathname === "/api/wishes") {
     validateSchema(body, {
@@ -4970,13 +5128,8 @@ async function api(request, env, url, ctx = null) {
     for (const item of items) {
       if (Array.from(item).length > 180) throw new HttpError(400, "Пункт превышает 180 символов", "INVALID_ITEMS");
     }
-    // Атомарность создания (REL-2B-01): цель и пункты — один batch, D1
-    // исполняет его единой транзакцией. Аварийное завершение воркера между
-    // INSERT'ами больше не оставляет «невидимой» цели без пунктов, поэтому
-    // компенсирующее удаление не нужно. goal_id для пунктов берётся
-    // last_insert_rowid(): предыдущий оператор batch'а — INSERT цели, между
-    // ними нет других INSERT'ов, а json_each разворачивает пункты в строки
-    // без единого выстрела в rowid.
+    // Цель и пункты создаются последовательно: INSERT цели с RETURNING id,
+    // затем один INSERT пунктов; при сбое цель удаляется (см. ниже).
     const goal = await env.DB.prepare("INSERT INTO goals(pair_id,created_by,title,is_private,created_at) VALUES(?,?,?,?,?) RETURNING id")
       .bind(pair.id, user.tg_id, title, body.is_private === true ? 1 : 0, now()).first();
     try {
@@ -5066,8 +5219,8 @@ async function api(request, env, url, ctx = null) {
     return addMovie();
   }
   // --- Группы фильмов/сериалов ---
-  // Создание группы из существующих записей: атомарный batch — либо группа
-  // со всеми связями, либо ничего (половинчатой группы не остаётся).
+  // Создание группы из существующих записей: родитель, затем части; при
+  // сбое частично созданная группа удаляется вместе со связями.
   if (request.method === "POST" && url.pathname === "/api/movie-groups") {
     validateSchema(body, {
       title: { type: "string", required: true, maxLength: MOVIE_GROUP_TITLE_MAX },
@@ -5109,22 +5262,17 @@ async function api(request, env, url, ctx = null) {
     }
     const groupId = crypto.randomUUID();
     const stamp = now();
+    await env.DB.prepare("INSERT INTO movie_groups(id,pair_id,title,group_type,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+      .bind(groupId, pair.id, title, groupType, user.tg_id, stamp, stamp).run();
     try {
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO movie_groups(id,pair_id,title,group_type,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
-          .bind(groupId, pair.id, title, groupType, user.tg_id, stamp, stamp),
-        ...ids.map((movieId, index) =>
-          env.DB.prepare("INSERT INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
-            .bind(pair.id, groupId, movieId, index, user.tg_id, stamp)
-        )
-      ]);
+      for (let index = 0; index < ids.length; index += 1) {
+        await env.DB.prepare("INSERT INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
+          .bind(pair.id, groupId, ids[index], index, user.tg_id, stamp).run();
+      }
     } catch (error) {
-      // Без транзакций частично созданная группа не должна остаться.
+      // Частично созданная группа убирается; триггер сносит и её элементы.
       try {
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?").bind(groupId, pair.id),
-          env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pair.id)
-        ]);
+        await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pair.id).run();
       } catch {}
       // Гонка: партнёр успел включить фильм в свою группу — UNIQUE(movie_id).
       if (String(error?.message || "").includes("UNIQUE constraint failed")) {
@@ -5172,10 +5320,9 @@ async function api(request, env, url, ctx = null) {
         if (orderIds.length !== currentIds.length || sortedOrder.some((id, i) => id !== sortedCurrent[i]) || new Set(orderIds).size !== orderIds.length) {
           throw new HttpError(400, "Порядок должен включать все части группы", "INVALID_ORDER");
         }
-        for (const [index, movieId] of orderIds.entries()) {
-          ops.push(env.DB.prepare("UPDATE movie_group_items SET position=? WHERE group_id=? AND movie_id=? AND pair_id=?")
-            .bind(index, groupId, movieId, pair.id));
-        }
+        const orderCases = orderIds.map(() => "WHEN ? THEN ?").join(" ");
+        ops.push(env.DB.prepare(`UPDATE movie_group_items SET position = CASE movie_id ${orderCases} END WHERE group_id=? AND pair_id=?`)
+          .bind(...orderIds.flatMap((movieId, index) => [movieId, index]), groupId, pair.id));
       }
       const sets = [];
       const values = [];
@@ -5187,17 +5334,14 @@ async function api(request, env, url, ctx = null) {
         values.push(stamp, groupId, pair.id);
         ops.push(env.DB.prepare(`UPDATE movie_groups SET ${sets.join(",")} WHERE id=? AND pair_id=?`).bind(...values));
       }
-      // Порядок и метаданные — одним batch: частичного применения нет.
-      await env.DB.batch(ops);
+      // Каждый оператор — отдельная SQL-команда (порядок — одна CASE-команда).
+      for (const statement of ops) await statement.run();
       return json(await state(env, user.tg_id));
     }
     if (request.method === "DELETE" && !subPath) {
       await movieGroupOr404(env, pair.id, groupId);
-      // Расформирование: уходят только связи, фильмы остаются отдельными.
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?").bind(groupId, pair.id),
-        env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pair.id)
-      ]);
+      // Расформирование: триггер movie_groups_after_delete_cleanup снимает связи.
+      await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pair.id).run();
       return json(await state(env, user.tg_id));
     }
     if (request.method === "POST" && subPath === "/items") {
@@ -5234,26 +5378,26 @@ async function api(request, env, url, ctx = null) {
       const posRow = await env.DB.prepare("SELECT COALESCE(MAX(position),-1)+1 AS next_pos FROM movie_group_items WHERE group_id=? AND pair_id=?")
         .bind(groupId, pair.id).first();
       const stamp = now();
-      const ops = [];
       if (existing) {
-        ops.push(env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND movie_id=? AND pair_id=?")
-          .bind(existing.group_id, movieId, pair.id));
-      }
-      ops.push(env.DB.prepare("INSERT INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
-        .bind(pair.id, groupId, movieId, Number(posRow?.next_pos || 0), user.tg_id, stamp));
-      if (sourceCleanup) {
-        ops.push(env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=?").bind(sourceCleanup, pair.id));
-        ops.push(env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(sourceCleanup, pair.id));
-      }
-      try {
-        await env.DB.batch(ops);
-      } catch (error) {
-        if (String(error?.message || "").includes("UNIQUE constraint failed")) {
-          throw new HttpError(409, "Фильм уже состоит в группе", "ALREADY_GROUPED");
+        const moved = await env.DB.prepare("UPDATE movie_group_items SET group_id=?, position=?, added_by=?, created_at=? WHERE group_id=? AND movie_id=? AND pair_id=?")
+          .bind(groupId, Number(posRow?.next_pos || 0), user.tg_id, stamp, existing.group_id, movieId, pair.id).run();
+        if (!Number(moved?.meta?.changes || 0)) throw new HttpError(404, "Часть не найдена в группе", "NOT_FOUND");
+      } else {
+        try {
+          await env.DB.prepare("INSERT INTO movie_group_items(pair_id,group_id,movie_id,position,added_by,created_at) VALUES(?,?,?,?,?,?)")
+            .bind(pair.id, groupId, movieId, Number(posRow?.next_pos || 0), user.tg_id, stamp).run();
+        } catch (error) {
+          if (String(error?.message || "").includes("UNIQUE constraint failed")) {
+            throw new HttpError(409, "Фильм уже состоит в группе", "ALREADY_GROUPED");
+          }
+          throw error;
         }
-        throw error;
       }
-      if (existing && !sourceCleanup) await disbandGroupIfSingleton(env, pair.id, existing.group_id);
+      if (existing && sourceCleanup) {
+        await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(sourceCleanup, pair.id).run();
+      } else if (existing) {
+        await disbandGroupIfSingleton(env, pair.id, existing.group_id);
+      }
       return json(await state(env, user.tg_id));
     }
     if (request.method === "DELETE" && itemMovieId !== null) {
@@ -5262,21 +5406,9 @@ async function api(request, env, url, ctx = null) {
       const item = await env.DB.prepare("SELECT movie_id FROM movie_group_items WHERE group_id=? AND movie_id=? AND pair_id=?")
         .bind(groupId, itemMovieId, pair.id).first();
       if (!item) throw new HttpError(404, "Часть не найдена в группе", "NOT_FOUND");
-      // BUG-2A-07: минимальный состав проверяется не устаревшим предварительным
-      // COUNT, а состоянием после удаления связи. Два параллельных удаления из
-      // группы из трёх частей оба проходили проверку «нас трое» и оба не
-      // запускали уборку, оставляя singleton-группу. batch атомарен и
-      // изолирован, поэтому операции внутри него гоночных окон не образуют:
-      // после удаления выбранной связи группа с одной частью расформировывается
-      // той же транзакцией (связи и строка группы), фильмы остаются в списке.
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND movie_id=? AND pair_id=?")
-          .bind(groupId, itemMovieId, pair.id),
-        env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND pair_id=? AND (SELECT COUNT(*) FROM movie_group_items WHERE group_id=?)<2")
-          .bind(groupId, pair.id, groupId),
-        env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=? AND (SELECT COUNT(*) FROM movie_group_items WHERE group_id=?)<2")
-          .bind(groupId, pair.id, groupId)
-      ]);
+      await env.DB.prepare("DELETE FROM movie_group_items WHERE group_id=? AND movie_id=? AND pair_id=?")
+        .bind(groupId, itemMovieId, pair.id).run();
+      await disbandGroupIfSingleton(env, pair.id, groupId);
       return json(await state(env, user.tg_id));
     }
   }
@@ -5295,12 +5427,6 @@ async function api(request, env, url, ctx = null) {
     if (daily.done) return json({ ...(await state(env, user.tg_id)), awarded: false });
 
     const stamp = now();
-    // Захват ритуала и начисление XP выполняются в одной транзакции (D1 batch).
-    // Если этап начисления завершится ошибкой, захват откатится вместе с ним,
-    // и повторный запрос сможет корректно повторить начисление.
-    // changes() отражает результат предыдущего UPDATE в той же транзакции:
-    // XP начисляется только если захват ритуала сработал (changes > 0),
-    // что исключает дубли и повторное начисление при гонках.
     // Ритуал и начисление XP атомарны на уровне триггера
     // daily_completions_xp_after_insert: вставка строки дня — единственный шаг.
     const insertedDaily = await env.DB.prepare("INSERT OR IGNORE INTO daily_completions(pair_id,tg_id,day,completed_at) VALUES(?,?,?,?)")
@@ -5700,7 +5826,7 @@ async function runActionOperation(env, tgId, actionType, refId, actionDate, stat
 
 // Обновление chat_data Widget после действия: кнопки блокируются,
 // показывается подтверждённый результат. Best-effort — действие уже
-// зафиксировано в D1, ошибка Telegram API только логируется.
+// зафиксировано в SQLite, ошибка Telegram API только логируется.
 async function updateWidgetChatData(env, chatId, messageId, resultText, accent) {
   try {
     const row = await env.DB.prepare("SELECT chat_data FROM telegram_notification_widgets WHERE chat_id=? AND message_id=?")
@@ -5778,7 +5904,7 @@ async function handleNotificationWidgetQuery(env, q) {
     try {
       status = await runActionOperation(env, tgId, token.action_type, token.ref_id, token.action_date, token.status);
     } catch (opError) {
-      // Операция не выполнилась (транзиентный сбой D1 и т.п.) — возвращаем
+      // Операция не выполнилась (транзиентный сбой базы и т.п.) — возвращаем
       // nonce, иначе кнопка была бы мертва до TTL при живом действии.
       try {
         await env.DB.prepare("UPDATE telegram_action_tokens SET consumed_at=NULL WHERE token=? AND tg_id=?")
@@ -6103,7 +6229,7 @@ function parseTimeMinutes(value, fallbackMinutes = 9 * 60) {
   return hours * 60 + minutes;
 }
 
-// Cron тикает раз в 15 минут (wrangler.jsonc), поэтому время из хвоста суток
+// Cron тикает раз в 15 минут (tgcloud.jsonc), поэтому время из хвоста суток
 // (23:46–23:59) иначе не срабатывает никогда: тик 23:45 ещё раньше назначенного,
 // а тик 00:00 уже попадает на новые сутки, где minutes=0 и условие «время
 // наступило» ложно до следующих суток — и снова мимо. Считаем время наступившим,
@@ -6458,7 +6584,7 @@ const EXPORT_SQL = {
     LEFT JOIN users u ON u.tg_id=p.created_by WHERE p.pair_id=?${scope === "mine" ? " AND p.created_by=?" : ""} ORDER BY p.created_at ASC, p.id ASC`,
   trips: (scope) => `SELECT t.id,t.title,t.note,t.saving_id,t.visited,t.visited_at,t.created_at,u.display_name AS author FROM trips t
     LEFT JOIN users u ON u.tg_id=t.created_by WHERE t.pair_id=?${scope === "mine" ? " AND t.created_by=?" : ""} ORDER BY t.created_at ASC, t.id ASC`,
-  memories: (scope) => `SELECT m.id,m.title,m.body,m.ascii_art,m.day,m.created_at,u.display_name AS author FROM memories m
+  memories: (scope) => `SELECT m.id,m.title,m.body,m.photo_id,m.day,m.created_at,u.display_name AS author FROM memories m
     LEFT JOIN users u ON u.tg_id=m.author_id WHERE m.pair_id=?${scope === "mine" ? " AND m.author_id=?" : ""} ORDER BY m.created_at ASC, m.id ASC`,
   quotes: (scope) => `SELECT q.id,q.body,q.source,q.created_at,u.display_name AS author FROM quotes q
     LEFT JOIN users u ON u.tg_id=q.author_id WHERE q.pair_id=?${scope === "mine" ? " AND q.author_id=?" : ""} ORDER BY q.created_at ASC, q.id ASC`,
@@ -6593,7 +6719,6 @@ function exportMemoryRow(row) {
     author: clean(row.author) || "Партнёр",
     title: clean(row.title) || null,
     body: row.body ?? "",
-    ascii_art: row.ascii_art ?? null,
     created_at: row.created_at
   };
 }
@@ -7165,7 +7290,7 @@ async function sendDigests(env) {
 const CYCLE_MS_DAY = 86400000;
 const CYCLE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // Формат + реальная календарная дата: «2026-13-01» проходит regexp, но это
-// несуществующий день — без проверки он уехал бы в D1 и ломал прогноз
+// несуществующий день — без проверки он уехал бы в базу и ломал прогноз
 // (cycleDayNum даёт NaN-соседей) и графики. Используется во всех маршрутах
 // /api/cycle/* вместо голого CYCLE_DATE_RE.
 function cycleValidDate(str) {
@@ -8348,7 +8473,7 @@ function cycleInsights(logs, measurements) {
   };
 }
 
-// Строка cycle_logs из D1 → объект дневника. Легаси-чистка на чтении:
+// Строка cycle_logs из SQLite → объект дневника. Легаси-чистка на чтении:
 // до этапа 4 эмоции и энергия жили кодами внутри симптомов — в каталоге их
 // больше нет, наружу отдаём только известные коды.
 function cycleLogFromRow(l) {
@@ -8549,7 +8674,7 @@ async function sendHealthReminders(env) {
       const tz = validTimeZone(userMeds[0].timezone) || DEFAULT_TZ;
       const today = cycleToday(tz);
       const nowHM = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date());
-      // D1 отдаёт BOOLEAN как 0/1: healthReminderKinds ждёт строго true.
+      // SQLite отдаёт BOOLEAN как 0/1: healthReminderKinds ждёт строго true.
       const normalized = userMeds.map(m => ({ ...m, remind_enabled: Number(m.remind_enabled) === 1 }));
       for (const { kind, text, medId } of healthReminderKinds(normalized, today, nowHM)) {
         // direct_action: «Принят»/«Пропущен» отмечают именно дату
@@ -8572,14 +8697,14 @@ async function sendHealthReminders(env) {
 
 // ---- Контакты («Дневник → Контакты»): телефонная книга пары ----
 
-// Транзиентные сбои D1 (обрыв соединения, «internal error» на стороне
-// Cloudflare) роняли сохранение контакта общим 500 — при повторном тапе
+// Транзиентные сбои базы (обрыв соединения, «internal error» на стороне
+// внешнего сбоя) роняли сохранение контакта общим 500 — при повторном тапе
 // обычно проходило. Одна повторная попытка при не-HTTP ошибке: все ветки
 // записи контакта атомарны (batch) или компенсируются, поэтому повтор
 // не создаёт дублей и не оставляет частичных данных.
 // Свой id для атомарной вставки контакта с номерами одним batch
 // (CONTACT-TXN-02): last_insert_rowid между операторами batch не используем —
-// на D1 его поведение внутри транзакции не гарантировано. Случайный id в
+// в SQLite его поведение внутри транзакции не гарантировано. Случайный id в
 // пределах 2^40: пространство ~1 трлн, коллизия практически исключена;
 // UNIQUE constraint при совпадении откатывает весь batch — сироты нет.
 function contactNewId() {
@@ -8700,7 +8825,6 @@ async function ensureSchema(env) {
           ["dates", "is_private"],
           ["dates", "show_years"],
           ["tasks", "is_private"],
-          ["memories", "ascii_art"],
           ["trips", "saving_id"]
         ];
         let schemaComplete = true;
@@ -8713,12 +8837,11 @@ async function ensureSchema(env) {
         }
         if (schemaComplete) {
           try {
-            await env.DB.batch([
-              env.DB.prepare(`INSERT OR IGNORE INTO pair_members(tg_id,pair_id,role,joined_at)
-                SELECT user_a,id,'a',created_at FROM pairs WHERE user_a!=0 AND EXISTS(SELECT 1 FROM users WHERE tg_id=pairs.user_a)`),
-              env.DB.prepare(`INSERT OR IGNORE INTO pair_members(tg_id,pair_id,role,joined_at)
-                SELECT user_b,id,'b',created_at FROM pairs WHERE user_b!=0 AND EXISTS(SELECT 1 FROM users WHERE tg_id=pairs.user_b)`)
-            ]);
+            for (const role of ["a", "b"]) {
+              const column = role === "a" ? "user_a" : "user_b";
+              await env.DB.prepare(`INSERT OR IGNORE INTO pair_members(tg_id,pair_id,role,joined_at)
+                SELECT ${column},id,'${role}',created_at FROM pairs WHERE ${column}!=0 AND EXISTS(SELECT 1 FROM users WHERE tg_id=pairs.${column})`).run();
+            }
           } catch (repairError) {
             console.error("pair_members repair failed", repairError);
           }
@@ -8746,7 +8869,10 @@ async function ensureSchema(env) {
     `CREATE TABLE IF NOT EXISTS member_stats (pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,tg_id INTEGER NOT NULL,points INTEGER NOT NULL DEFAULT 0,streak INTEGER NOT NULL DEFAULT 0,best_streak INTEGER NOT NULL DEFAULT 0,last_activity TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY (pair_id,tg_id))`,
     `CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,title TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open',day TEXT,time TEXT,monthly INTEGER NOT NULL DEFAULT 0,yearly INTEGER NOT NULL DEFAULT 0,is_private INTEGER NOT NULL DEFAULT 0,created_by INTEGER NOT NULL,created_at INTEGER NOT NULL,completed_by INTEGER,completed_at INTEGER)`,
     `CREATE TABLE IF NOT EXISTS dates (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,title TEXT NOT NULL,day TEXT NOT NULL,time TEXT,recurs INTEGER NOT NULL DEFAULT 1,monthly INTEGER NOT NULL DEFAULT 0,is_private INTEGER NOT NULL DEFAULT 0,created_by INTEGER NOT NULL DEFAULT 0,kind TEXT NOT NULL DEFAULT 'date',show_years INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,author_id INTEGER NOT NULL,title TEXT,body TEXT NOT NULL,ascii_art TEXT,day TEXT NOT NULL,created_at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,author_id INTEGER NOT NULL,title TEXT,body TEXT NOT NULL,photo_id INTEGER,day TEXT NOT NULL,created_at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL,owner_id INTEGER NOT NULL,entity_type TEXT NOT NULL DEFAULT 'memory',entity_id INTEGER NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_photos_entity ON photos(entity_type,entity_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_photos_pair ON photos(pair_id)`,
     `CREATE TABLE IF NOT EXISTS wishes (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,owner_id INTEGER NOT NULL,body TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,done_at INTEGER,created_at INTEGER NOT NULL,url TEXT,comment TEXT,is_private INTEGER NOT NULL DEFAULT 0,shared_at INTEGER)`,
     `CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,author_id INTEGER NOT NULL,body TEXT NOT NULL,source TEXT,created_at INTEGER NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS places (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,created_by INTEGER NOT NULL,title TEXT NOT NULL,note TEXT,url TEXT,visited INTEGER NOT NULL DEFAULT 0,visited_at INTEGER,visited_by INTEGER,created_at INTEGER NOT NULL)`,
@@ -8776,6 +8902,7 @@ async function ensureSchema(env) {
     `CREATE INDEX IF NOT EXISTS idx_cycle_periods_tg_start ON cycle_periods(tg_id,start_date)`,
     `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_insert BEFORE INSERT ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.tg_id=NEW.tg_id AND old.start_date<>NEW.start_date AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
     `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_update BEFORE UPDATE OF tg_id,start_date,end_date,end_unknown ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.id<>NEW.id AND old.tg_id=NEW.tg_id AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
+    `CREATE TRIGGER IF NOT EXISTS memories_after_delete_cleanup AFTER DELETE ON memories BEGIN DELETE FROM photos WHERE entity_type='memory' AND entity_id=OLD.id; END`,
     `CREATE TABLE IF NOT EXISTS cycle_logs (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL,date TEXT NOT NULL,flow TEXT,clots INTEGER NOT NULL DEFAULT 0,energy TEXT,mood TEXT,symptoms TEXT,symptoms_clear INTEGER NOT NULL DEFAULT 0,note TEXT,sex TEXT,sex_count INTEGER NOT NULL DEFAULT 1,leakage TEXT,pain_score INTEGER,pain_locations TEXT,life_impact TEXT,mucus TEXT,sleep_hours REAL,sleep_quality TEXT,stress TEXT,sick INTEGER NOT NULL DEFAULT 0,travel INTEGER NOT NULL DEFAULT 0,weight_kg REAL,bleeding_details TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(tg_id,date))`,
     `CREATE INDEX IF NOT EXISTS idx_cycle_logs_tg_date ON cycle_logs(tg_id,date)`,
     // Этап 6/P2: серия измерений (BBT/ЛГ — несколько в день), справочник
@@ -8830,7 +8957,7 @@ async function ensureSchema(env) {
     `CREATE INDEX IF NOT EXISTS idx_telegram_updates_received_at ON telegram_updates(received_at)`,
     `CREATE INDEX IF NOT EXISTS idx_daily_completions_pair_day ON daily_completions(pair_id,day)`
   ];
-  await env.DB.batch(statements.map(sql => env.DB.prepare(sql)));
+  for (const statement of statements) await env.DB.prepare(statement).run();
   for (const [table, column, definition] of [
     ["users", "timezone", "TEXT NOT NULL DEFAULT 'Europe/Moscow'"],
     ["users", "gender", "TEXT"],
@@ -8860,9 +8987,7 @@ async function ensureSchema(env) {
     ["wishes", "url", "TEXT"],
     ["wishes", "comment", "TEXT"],
     ["memories", "title", "TEXT"],
-    // ASCII-вложение дневника (migrations/0050): колонки нет на базах,
-    // созданных до этой версии.
-    ["memories", "ascii_art", "TEXT"],
+    ["memories", "photo_id", "INTEGER"],
     ["tasks", "monthly", "INTEGER NOT NULL DEFAULT 0"],
     ["tasks", "yearly", "INTEGER NOT NULL DEFAULT 0"],
     ["dates", "monthly", "INTEGER NOT NULL DEFAULT 0"],
@@ -8965,60 +9090,10 @@ async function ensureSchema(env) {
     tailStatements.push(env.DB.prepare(`INSERT INTO app_meta(key,value) VALUES('cycle_share_categories_backfill_v1','1')
       ON CONFLICT(key) DO UPDATE SET value=excluded.value`));
   }
-  await env.DB.batch(tailStatements);
+  for (const statement of tailStatements) await statement.run();
   await env.DB.prepare(
     "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
   ).bind(DB_SCHEMA_VERSION).run();
-}
-
-async function setup(request, env, url) {
-  const missing = ["BOT_TOKEN", "WEBHOOK_SECRET"].filter(key => !env[key]);
-  if (missing.length) {
-    return json({ error: `Cloudflare Worker не видит: ${missing.join(", ")}`, missing }, 503);
-  }
-  const ip = request.headers.get("cf-connecting-ip") || "unknown";
-  // Лимит применяем до проверки секрета, чтобы неудачные попытки тоже учитывались.
-  await rateLimit(env, `setup:${ip}`, 5, 600);
-  const supplied = request.headers.get("x-setup-token") ||
-    (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  const expected = env.SETUP_TOKEN || env.BOT_TOKEN;
-  if (!safeEqual(supplied, expected)) return json({ error: "Неверный секрет настройки" }, 403, { "www-authenticate": "Bearer" });
-  const origin = request.headers.get("origin");
-  if (origin && origin !== (env.APP_ORIGIN || url.origin)) return json({ error: "Origin не разрешён" }, 403);
-  try {
-    await ensureSchema(env);
-  } catch (error) {
-    console.error("D1 setup failed", error);
-    return json({ error: "Не удалось обновить таблицы D1" }, 500);
-  }
-  const base = (env.APP_ORIGIN || url.origin).replace(/\/$/, "");
-  // getMe заодно проверяет токен и возвращает has_main_web_app — признак
-  // Main Mini App, которая задаётся вручную в @BotFather (кнопка «ОТКРЫТЬ»
-  // в списке чатов появляется только после этого).
-  let hasMainApp = false;
-  try {
-    await telegram(env, "setWebhook", {
-      url: `${base}/telegram/webhook`,
-      secret_token: env.WEBHOOK_SECRET,
-      allowed_updates: ["message", "widget_query", "callback_query"],
-      drop_pending_updates: false
-    });
-    const [, , me] = await Promise.all([
-      telegram(env, "setMyCommands", { commands: [
-        { command: "menu", description: "Наше пространство" },
-        { command: "help", description: "Как работает DuoPlan" }
-      ] }),
-      telegram(env, "setChatMenuButton", { menu_button: { type: "web_app", text: "DuoPlan", web_app: { url: `${base}/app` } } }),
-      telegram(env, "getMe", {})
-    ]);
-    hasMainApp = me?.has_main_web_app === true;
-    await env.DB.prepare("INSERT INTO app_meta(key,value) VALUES('setup_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-      .bind(DB_SCHEMA_VERSION).run();
-  } catch (error) {
-    console.error("Telegram setup failed", error);
-    return json({ error: "Таблицы готовы, но Telegram не ответил. Проверьте BOT_TOKEN." }, 502);
-  }
-  return json({ ok: true, webhook_url: `${base}/telegram/webhook`, mini_app_url: `${base}/app`, has_main_web_app: hasMainApp, version: APP_VERSION });
 }
 
 export {

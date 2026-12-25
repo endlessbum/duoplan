@@ -13,7 +13,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -147,6 +147,7 @@ const buildApi = new Function(
     extractBraced("function optionalTime"),
     extractBraced("function showYearsValue"),
     extractBraced("function planSchedule"),
+    extractBraced("function parseUrlString"),
     extractBraced("function wishUrl"),
     extractBraced("async function ensureWishOwner"),
     extractBraced("async function ensureDateVisible"),

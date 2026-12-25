@@ -1,7 +1,9 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import { sql } from 'sdk/db';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const users = 'duoplan_probe_xp_users_20261222';
   const completions = 'duoplan_probe_xp_completions_20261222';
   const audit = 'duoplan_probe_xp_audit_20261222';

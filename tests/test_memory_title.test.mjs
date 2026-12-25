@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -44,11 +44,11 @@ const buildApi = new Function(
     extractLine("const ACCENT_KEYS"),
     extractBraced("function validateSchema"),
     extractBraced("function textField"),
-    extractBraced("function validateAsciiArt"),
     extractBraced("function validDate"),
     extractBraced("function optionalDay"),
     extractBraced("function optionalTime"),
     extractBraced("function planSchedule"),
+    extractBraced("function parseUrlString"),
     extractBraced("function wishUrl"),
     extractBraced("async function ensureWishOwner"),
     extractBraced("async function ensureDateVisible"),
@@ -94,11 +94,9 @@ test("POST /api/memories пишет title рядом с телом записи"
   });
   await api(request, env, new URL("https://duoplan.test/api/memories"));
   const insert = queries.find((q) => q.sql.startsWith("INSERT INTO memories"));
-  equal(insert.args.length, 7);
+  equal(insert.args.length, 6);
   equal(insert.args[2], "Тёплый вечер");
   equal(insert.args[3], "Текст воспоминания");
-  // ascii_art — пятая колонка INSERT (nullable, без вложения — NULL).
-  equal(insert.args[4], null);
 });
 
 test("POST /api/memories без title пишет NULL — у записи не будет заголовка", async () => {
@@ -125,9 +123,9 @@ test("PATCH /api/memories обновляет title вместе с телом", 
 });
 
 test("state() и архив отдают title вместе с телом записи", () => {
-  deepStrictEqual(source.includes("m.id,m.title,m.body,m.ascii_art,m.day"), true, "state(): m.title в выборке");
+  deepStrictEqual(source.includes("m.id,m.title,m.body,m.photo_id,m.day"), true, "state(): m.title в выборке");
   const archive = source.slice(source.indexOf("memories: {"), source.indexOf("memories: {") + 400);
-  deepStrictEqual(archive.includes("m.ascii_art"), true, "ARCHIVE_QUERIES.memories без m.title");
+  deepStrictEqual(archive.includes("m.photo_id"), true, "ARCHIVE_QUERIES.memories без m.title");
 });
 
 test("PD-MEMORIES-001: create/PATCH day и сортировка ленты по дню", async () => {
@@ -137,7 +135,7 @@ test("PD-MEMORIES-001: create/PATCH day и сортировка ленты по 
   });
   await api(request, env, new URL("https://duoplan.test/api/memories"));
   const insert = queries.find((q) => q.sql.startsWith("INSERT INTO memories"));
-  equal(insert.args[5], "2026-11-19", "create не сохранил указанный день");
+  equal(insert.args[4], "2026-11-19", "create не сохранил указанный день");
 
   const noDay = makeEnv({
     pair: { id: 1, timezone: "Europe/Moscow" },
@@ -145,7 +143,7 @@ test("PD-MEMORIES-001: create/PATCH day и сортировка ленты по 
   });
   await noDay.api(noDay.request, noDay.env, new URL("https://duoplan.test/api/memories"));
   const insertNoDay = noDay.queries.find((q) => q.sql.startsWith("INSERT INTO memories"));
-  equal(insertNoDay.args[5].length, 10, "без day должна подставиться дата пары");
+  equal(insertNoDay.args[4].length, 10, "без day должна подставиться дата пары");
 
   const patch = makeEnv({
     pair: { id: 1, timezone: "Europe/Moscow" },

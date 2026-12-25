@@ -1,7 +1,9 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import { processUpdate } from '../lib/bot.js';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const updateId = 990000000001;
   const result = await processUpdate({
     update: {

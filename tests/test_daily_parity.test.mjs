@@ -17,7 +17,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const contract = JSON.parse(readFileSync(join(here, "fixtures", "daily_actions.json"), "utf8"));
 
 const actions = new Function(`return ${source.match(/const DAILY_ACTIONS = (\[[\s\S]*?\]);/)[1]}`)();

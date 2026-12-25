@@ -11,7 +11,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -28,7 +28,9 @@ function extractBraced(declaration) {
 }
 
 const HttpError = new Function(`${extractBraced("class HttpError")}\nreturn HttpError;`)();
-const loadWishUrl = new Function("HttpError", "clean", `${extractBraced("function wishUrl")}\nreturn wishUrl;`);
+const loadWishUrl = new Function("HttpError", "clean", `${extractBraced("function parseUrlString")}
+${extractBraced("function wishUrl")}
+return wishUrl;`);
 const wishUrl = loadWishUrl(HttpError, value => String(value ?? "").trim());
 
 test("пустая ссылка у желания допустима и означает «без ссылки»", () => {

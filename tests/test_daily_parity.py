@@ -20,7 +20,7 @@ def test_action_list_matches_worker_source():
     Если кто-то поправит текст в Worker, не обновив контракт и Python,
     тест падает здесь, а не в продакшене.
     """
-    source = (ROOT / "worker.js").read_text(encoding="utf-8")
+    source = (ROOT / "tgcloud" / "lib" / "worker.js").read_text(encoding="utf-8")
     start = source.index("const DAILY_ACTIONS = [")
     end = source.index("];", start)
     block = source[start:end]

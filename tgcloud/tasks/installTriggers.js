@@ -1,22 +1,16 @@
-import { ensureTriggers, listTriggers, TRIGGERS } from '../lib/triggers.js';
+import { ensureTriggers, listTriggers, TRIGGERS, verifyTriggers } from '../lib/triggers.js';
 
 export default async function () {
   await ensureTriggers();
-  const installed = await listTriggers();
-  const names = installed.map((row) => row.name);
-  const missing = TRIGGERS.map((t) => t.name).filter((name) => !names.includes(name));
+  await verifyTriggers();
+  const installed = (await listTriggers()).map((row) => row.name).filter((name) =>
+    TRIGGERS.some((trigger) => trigger.name === name));
 
   const result = {
     expected: TRIGGERS.map((t) => t.name),
-    installed: names,
-    missing,
+    installed,
   };
 
   console.log('TRIGGERS INSTALLED', JSON.stringify(result));
-
-  if (missing.length) {
-    throw new Error('TRIGGERS MISSING: ' + JSON.stringify(missing));
-  }
-
   return result;
 }

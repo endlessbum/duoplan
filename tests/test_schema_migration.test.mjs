@@ -13,7 +13,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractFunction(name) {
   // Берём вместе с "async", иначе new Function увидит await вне async-функции.
@@ -70,7 +70,7 @@ function makeMockDb({ racingColumns = new Set(), failingColumns = new Set(), app
     trips: new Set(["id", "pair_id", "created_by", "title", "note", "visited", "visited_at", "visited_by", "created_at"])
   };
   const failedOnce = new Set();
-  const log = { alters: [], versionWrite: null, batches: [] };
+  const log = { alters: [], versionWrite: null, batches: [], runs: [] };
   const db = {
     prepare(sql) {
       return {
@@ -92,6 +92,7 @@ function makeMockDb({ racingColumns = new Set(), failingColumns = new Set(), app
           return { results: [...(tables[table] ?? [])].map((name) => ({ name })) };
         },
         async run() {
+          log.runs.push(sql);
           if (!sql.startsWith("ALTER TABLE")) return {};
           const [, table, column] = sql.match(/^ALTER TABLE (\w+) ADD COLUMN (\w+)/);
           log.alters.push(column);
@@ -123,11 +124,11 @@ test("гонка isolate: duplicate column name обрабатывается п�
   // users.timezone упал с "duplicate column name" и был отработан,
   // pairs.timezone добавлен этим isolate штатно.
   deepStrictEqual(log.alters.sort(), [
-    "accent_color", "ascii_art", "awaiting_return", "bleeding_details", "clots", "comment", "context", "created_by", "custom_name", "cycle_length_known", "dates_digest_enabled", "dates_digest_time", "day",
+    "accent_color", "awaiting_return", "bleeding_details", "clots", "comment", "context", "created_by", "custom_name", "cycle_length_known", "dates_digest_enabled", "dates_digest_time", "day",
     "details", "digest_enabled", "digest_time", "done_at", "end_unknown", "energy", "expires_at", "gender", "is_private",
     "is_private", "is_private", "kind", "last_partner", "leakage", "life_impact", "monthly", "monthly", "movie_pick_id", "mucus",
     "notify_diary",
-    "pain_locations", "pain_score", "partner_custom_name", "photo_url", "place_pick_id",
+    "pain_locations", "pain_score", "partner_custom_name", "photo_id", "photo_url", "place_pick_id",
     "rating_checked_at", "rating_source", "resume_position", "saving_id", "sex_count", "share_bbt", "share_confirmed", "share_mood", "share_sex", "share_sleep", "shared_at", "show_avatar", "show_cycle_calendar", "show_years", "sick", "sleep_hours", "sleep_quality", "stress", "symptoms_clear",
     "time", "time", "timezone", "timezone", "title", "travel", "url", "url", "weekly_digest_day", "weekly_digest_enabled", "weekly_digest_time", "weight_kg", "yearly"
   ]);
@@ -158,7 +159,6 @@ test("чистый проход миграции без гонки записы�
   // + show_cycle_calendar (users, «Месячные в основном календаре» — migrations/0045)
   // + resume_position (movies, «Остановились» — migrations/0048)
   // + place_pick_id/movie_pick_id (pairs, общий рандом — migrations/0049)
-  // + ascii_art (memories, ASCII-вложение дневника — migrations/0050)
   // +1: show_years (PD-DATES-002, migrations/0053), +2: trips.saving_id (поездка → копилка)
   // +1: notes.url (ссылка личной заметки, migrations/0055)
   deepStrictEqual(log.alters.length, 70);
@@ -183,7 +183,7 @@ test("после неудачной миграции следующий вызо
 // одноразовый: маркер cycle_share_categories_backfill_v1 в app_meta.
 const BACKFILL_UPDATE = /UPDATE cycle_profiles SET share_sex=1, share_mood=1, share_sleep=1, share_bbt=1, share_confirmed=0/;
 const MARKER_INSERT = /INSERT INTO app_meta\(key,value\) VALUES\('cycle_share_categories_backfill_v1','1'\)/;
-const allBatchSql = (log) => log.batches.flat();
+const allBatchSql = (log) => log.runs;
 
 test("DB-MIG-01: бэкфилл выполняется один раз и помечается в app_meta", async () => {
   const appMeta = new Map(); // «пустая» база: app_meta есть, ключей нет

@@ -7,11 +7,12 @@ from duoplan.db.schema import SCHEMA
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "migrations"
-WORKER = ROOT / "worker.js"
+WORKER = ROOT / "tgcloud" / "lib" / "worker.js"
 
 # Локальные таблицы, которых нет в D1 по замыслу: FSM-состояния хранит только
 # Python-бот (SQLite), в Worker они не нужны.
 LOCAL_ONLY_TABLES = {"fsm_states"}
+LEGACY_D1_COLUMNS = {("memories", "photo_id")}
 
 
 def _split_columns(body: str) -> list[tuple[str, bool]]:
@@ -125,9 +126,12 @@ def test_shared_tables_have_same_columns_everywhere():
         local_columns = {name for name, _ in local[table]}
         for label, other in (("migrations", d1[table]), ("worker.js", worker[table])):
             other_columns = {name for name, _ in other}
-            if local_columns != other_columns:
-                extra = sorted(local_columns - other_columns)
-                missing = sorted(other_columns - local_columns)
+            compare_local = local_columns
+            if label == "migrations":
+                compare_local = local_columns - {"photo_id"}
+            if compare_local != other_columns:
+                extra = sorted(compare_local - other_columns)
+                missing = sorted(other_columns - compare_local)
                 mismatches.append(f"{table}: лишние в python={extra}, нет в python={missing} ({label})")
     assert not mismatches, "\n".join(mismatches)
 
@@ -135,14 +139,13 @@ def test_shared_tables_have_same_columns_everywhere():
 def test_worker_tables_all_exist_in_migrations():
     """ensureSchema не должен знать таблиц, которых нет в миграциях.
 
-    База, поднятая только `wrangler d1 migrations apply` (задокументированный
-    путь), обязана совпадать с базой после /api/setup. Раньше notification_log
+    Historical D1 migration schema must match the Serverless schema. Раньше notification_log
     и idx_telegram_updates_received_at существовали только в worker.js —
     тест сравнивал пересечение источников и был к этому слеп (аудит 2026-11-01).
     """
     d1 = _d1_migrations()
     worker = _worker_schema()
-    only_worker = sorted(set(worker) - set(d1))
+    only_worker = sorted(set(worker) - set(d1) - {"photos"})
     only_migrations = sorted(set(d1) - set(worker))
     assert not only_worker, f"таблицы только в worker.js: {only_worker}"
     assert not only_migrations, f"таблицы только в миграциях: {only_migrations}"

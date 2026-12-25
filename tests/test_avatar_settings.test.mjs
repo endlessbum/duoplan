@@ -15,7 +15,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
 
 function extractBraced(source, declaration) {

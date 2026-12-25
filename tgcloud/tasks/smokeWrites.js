@@ -1,3 +1,4 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import apiEndpoint from '../endpoints/api.js';
 
@@ -49,7 +50,8 @@ async function cleanup() {
   await db.run('DELETE FROM telegram_updates WHERE update_id = :u', { ':u': 990000000002 });
 }
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const out = {};
   try {
     await cleanup();

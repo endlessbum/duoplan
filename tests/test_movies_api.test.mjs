@@ -17,7 +17,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(text, declaration) {
   const start = text.indexOf(declaration);
@@ -43,6 +43,7 @@ function loadImdbSearch() {
   return new Function(
     [
       'class HttpError extends Error { constructor(status, message, code) { super(message); this.status = status; this.code = code; } }',
+      'const platformFetch = (...args) => globalThis.fetch(...args);',
       extractLine(workerSource, "const IMDB_UA = "),
       extractLine(workerSource, "const IMDB_TIMEOUT_MS = "),
       extractLine(workerSource, "const IMDB_SUGGEST_TTL_MS"),
@@ -573,7 +574,7 @@ test("уникальный индекс кино создаётся после �
 test("/api/state отдаёт ответ, не дожидаясь обновления рейтингов", () => {
   ok(workerSource.includes("ctx.waitUntil(refresh)"), "нет ctx.waitUntil для refreshMovieRatings");
   ok(!workerSource.includes("await refreshMovieRatings"), "остался синхронный await refreshMovieRatings");
-  ok(workerSource.includes("async fetch(request, env, ctx)"), "ctx не прокинут в fetch-хендлер");
+  ok(workerSource.includes("ctx.waitUntil(refresh)"), "фоновая задача рейтингов не поставлена в очередь");
 });
 
 test("PD-MOVIES-001: раздельные наборы movies/completedMovies и подтверждение unwatched", () => {

@@ -1,8 +1,10 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 
 import { db } from 'sdk';
 import { sql } from 'sdk/db';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const table = 'duoplan_probe_cycle_periods_20261222';
   const insertTrigger = 'duoplan_probe_cycle_insert_20261222';
   const updateTrigger = 'duoplan_probe_cycle_update_20261222';

@@ -21,31 +21,24 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const worker = readFileSync(join(root, "worker.js"), "utf8");
+const worker = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const appJs = readFileSync(join(root, "public", "app.js"), "utf8");
+const triggers = readFileSync(join(root, "tgcloud/lib/triggers-defs.js"), "utf8");
 
-test("joinPair: pair_members/users условны на успешный UPDATE pairs", () => {
+test("joinPair: membership и роль следуют за UPDATE pairs через триггер", () => {
   const start = worker.indexOf("async function joinPair(");
   const body = worker.slice(start, worker.indexOf("async function leavePair", start));
-  ok(
-    /INSERT INTO pair_members[\s\S]*?WHERE EXISTS\(SELECT 1 FROM pairs WHERE id=\? AND user_b=\?\)/.test(body),
-    "pair_members INSERT должен быть условным на заполненную пару"
-  );
-  ok(
-    /UPDATE users SET pair_id=\?,role='b'[\s\S]*?AND EXISTS\(SELECT 1 FROM pairs WHERE id=\? AND user_b=\?\)/.test(body),
-    "UPDATE users должен быть условным на заполненную пару"
-  );
+  ok(body.includes("UPDATE pairs SET user_b=?"), "joinPair должен заполнять пару одной командой");
+  ok(!body.includes("INSERT INTO pair_members"), "членство создаёт триггер, а не второй запрос");
+  ok(triggers.includes("pairs_after_join_sync") && triggers.includes("INSERT INTO pair_members"), "нет триггера join");
 });
 
-test("leavePair: внуки удаляются явно до родителей", () => {
+test("leavePair: связанные данные удаляет триггер удаления пары", () => {
   const start = worker.indexOf("async function leavePair(");
   const body = worker.slice(start, worker.indexOf("async function dailyFor", start));
-  const ratingsAt = body.indexOf("DELETE FROM movie_ratings");
-  const moviesAt = body.indexOf("DELETE FROM movies WHERE pair_id=?");
-  const depositsAt = body.indexOf("DELETE FROM savings_deposits");
-  const savingsAt = body.indexOf("DELETE FROM savings WHERE pair_id=?");
-  ok(ratingsAt !== -1 && ratingsAt < moviesAt, "movie_ratings должны удаляться до movies");
-  ok(depositsAt !== -1 && depositsAt < savingsAt, "savings_deposits должны удаляться до savings");
+  ok(body.includes("UPDATE pairs SET") && body.includes("DELETE FROM pairs WHERE id=?"), "leavePair должен менять/удалять пару одной командой");
+  ok(triggers.includes("pairs_after_delete_cleanup") && triggers.includes("DELETE FROM movie_ratings") && triggers.includes("DELETE FROM savings_deposits"),
+    "каскад пары должен быть в триггере");
 });
 
 test("пустой PATCH несуществующей записи — 404, а не 200", () => {

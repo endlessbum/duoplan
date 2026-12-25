@@ -29,7 +29,7 @@ const end = appJs.indexOf("function sureLabel()", start);
 ok(start !== -1 && end !== -1, "блок закрытия окна не найден");
 const fragment = appJs.slice(start, end);
 
-function makeEnv({ context = {}, dirty = false, submitting = false, asciiInitial = null, menuOpen = false, confirmPresent = true, dialogOpen = true } = {}) {
+function makeEnv({ context = {}, dirty = false, submitting = false, photoInitial = null, menuOpen = false, confirmPresent = true, dialogOpen = true } = {}) {
   const listeners = { dialog: [], stay: [], leave: [], form: [] };
   const dialog = {
     open: dialogOpen,
@@ -45,11 +45,11 @@ function makeEnv({ context = {}, dirty = false, submitting = false, asciiInitial
   const confirmLeave = { addEventListener: (n, fn) => listeners.leave.push([n, fn]) };
   const api = new Function(
     "dialog", "dialogContext", "dialogConfirm", "dialogConfirmText", "dialogConfirmStay", "dialogConfirmLeave",
-    "dialogDirty", "dialogAsciiInitialMode", "dialogSubmitting", "document", "dialogForm",
+    "dialogDirty", "dialogPhotoInitialMode", "dialogSubmitting", "document", "dialogForm",
     `${fragment}\nreturn { isDialogDirty, requestDialogClose, onDialogBackdropClick, onDialogCancel, markDialogDirtyOnEdit };`
   )(
     dialog, context, confirm, confirmText, confirmStay, confirmLeave,
-    dirty, asciiInitial, submitting,
+    dirty, photoInitial, submitting,
     { querySelector: (sel) => (menuOpen && sel === ".item-actions.is-open" ? {} : null) },
     { addEventListener: (name, fn) => listeners.form.push([name, fn]) }
   );
@@ -71,14 +71,14 @@ test("окно с вводом показывает подтверждение �
   equal(confirmStay.focused, 1, "фокус не на «Продолжить»");
 });
 
-test("изменения: поля, ASCII-вложение и состояние вне формы", () => {
+test("изменения: поля, фото-вложение и состояние вне формы", () => {
   equal(makeEnv({ dirty: true }).api.isDialogDirty(), true, "ввод в поля не считается изменением");
-  const ascii = makeEnv({ context: { ascii: { mode: "delete" } }, asciiInitial: "keep" });
-  equal(ascii.api.isDialogDirty(), true, "смена режима ASCII-вложения не считается изменением");
+  const photo = makeEnv({ context: { photo: { mode: "delete" } }, photoInitial: "keep" });
+  equal(photo.api.isDialogDirty(), true, "смена режима фото-вложения не считается изменением");
   const hook = makeEnv({ context: { isDirty: () => true } });
   equal(hook.api.isDialogDirty(), true, "isDirty диалога игнорируется");
-  equal(makeEnv({ context: { ascii: { mode: "keep" } }, asciiInitial: "keep" }).api.isDialogDirty(), false,
-    "неизменный режим ASCII считается правкой");
+  equal(makeEnv({ context: { photo: { mode: "keep" } }, photoInitial: "keep" }).api.isDialogDirty(), false,
+    "неизменный режим фото не считается правкой");
   equal(makeEnv({ context: { isDirty: () => false } }).api.isDialogDirty(), false, "isDirty=false трактуется как правка");
 });
 
@@ -127,14 +127,14 @@ test("кнопки подтверждения: «Продолжить» оста
   deepStrictEqual({ closed: d2.closed, shown: c2.hidden === false }, { closed: false, shown: false });
 });
 
-test("ввод отмечает окно изменённым, кроме ASCII-блока", () => {
+test("ввод отмечает окно изменённым, кроме кнопок фото", () => {
   const { api } = makeEnv();
   equal(api.isDialogDirty(), false);
   api.markDialogDirtyOnEdit({ target: { closest: () => null } });
   equal(api.isDialogDirty(), true, "ввод в поле не отметил окно");
-  const ascii = makeEnv();
-  ascii.api.markDialogDirtyOnEdit({ target: { closest: (sel) => (sel === ".ascii-toolbar" ? {} : null) } });
-  equal(ascii.api.isDialogDirty(), false, "палитры ASCII посчитаны правкой полей");
+  const photo = makeEnv();
+  photo.api.markDialogDirtyOnEdit({ target: { closest: (sel) => (sel === ".photo-toolbar" ? {} : null) } });
+  equal(photo.api.isDialogDirty(), false, "кнопки блока фото не считаются правкой полей");
   const closed = makeEnv({ dialogOpen: false });
   closed.api.markDialogDirtyOnEdit({ target: { closest: () => null } });
   equal(closed.api.isDialogDirty(), false, "ввод при закрытом окне что-то отметил");
@@ -159,7 +159,7 @@ test("слушатели навешаны: клик и cancel на окно, в�
 test("открытие окна сбрасывает правки предыдущего, закрытое окно не считается изменённым", () => {
   const open = appJs.slice(appJs.indexOf("function openDialog("), appJs.indexOf("function sureLabel()"));
   match(open, /dialogDirty = false;/);
-  match(open, /dialogAsciiInitialMode = config\.ascii\?\.mode \?\? null;/);
+  match(open, /dialogPhotoInitialMode = config\.photo\?\.mode \?\? null;/);
   match(open, /hideDialogCloseConfirm\(\);\s*hideDialogError\(\);\s*dialog\.showModal\(\);/);
   // Разметка тулбара вписывается в value без событий — правку отмечает сам обработчик.
   match(appJs, /applyFmtMarker\(field, btn\.dataset\.fmt\);[\s\S]{0,220}?dialogDirty = true;/);

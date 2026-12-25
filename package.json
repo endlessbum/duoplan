@@ -2,17 +2,18 @@
   "name": "duoplan",
   "version": "1.0.0",
   "private": true,
-  "description": "DuoPlan: Cloudflare Worker, D1, Telegram Mini App и локальный Python-бот",
+  "description": "DuoPlan: Telegram Serverless production Mini App и бот",
   "scripts": {
-    "dev": "wrangler dev --local --port 8788",
-    "deploy": "wrangler deploy",
-    "deploy:dry-run": "wrangler deploy --dry-run",
-    "d1:migrate:local": "wrangler d1 migrations apply duoplan --local",
-    "test": "node --test \"tests/*.test.mjs\""
+    "test": "node --test \"tests/*.test.mjs\"",
+    "build:static": "node scripts/build-static.mjs",
+    "smoke:staging": "node scripts/staging-smoke.mjs",
+    "tgcloud:status": "tgcloud status",
+    "tgcloud:diff": "tgcloud diff",
+    "tgcloud:push": "tgcloud push",
+    "tgcloud:run": "tgcloud run"
   },
   "devDependencies": {
     "@tgcloud/cli": "^0.3.0",
-    "linkedom": "^0.18.15",
-    "wrangler": "4.160.0"
+    "linkedom": "^0.18.15"
   }
 }

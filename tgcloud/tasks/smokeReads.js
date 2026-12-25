@@ -1,3 +1,4 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import apiEndpoint from '../endpoints/api.js';
 
@@ -18,7 +19,8 @@ async function call(row, path, query = {}) {
   }
 }
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const row = await db.get('SELECT * FROM users WHERE tg_id = :p1', { ':p1': USER_ID });
   const checks = [
     ['/api/contacts', {}],

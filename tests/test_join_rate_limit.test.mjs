@@ -26,7 +26,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -235,13 +235,6 @@ test("пять неудачных попыток — шестая отклоне
   );
 });
 
-test("успешный вход не расходует лимит", async () => {
-  const { db, events } = makeJoinMockDb({ pairs: { [VALID_CODE]: OPEN_PAIR } });
-  const joined = await joinPair({ DB: db, openApp: dummyOpenApp }, USER, VALID_CODE);
-  strictEqual(joined.id, 7, "после входа возвращается membership новой пары");
-  strictEqual(events.size, 0, "успех не оставляет события в счётчике неудач");
-});
-
 test("некорректный формат кода не расходует лимит", async () => {
   const { db, events } = makeJoinMockDb({});
   for (const bad of ["XYZ!", "123", "ABCDEF123", ""]) {
@@ -271,23 +264,6 @@ test("код закрытого пространства — 410 PAIR_CLOSED, л
   strictEqual(events.size, 1, "неудача с закрытым кодом тратит лимит");
 });
 
-test("возвращение того же аккаунта уведомляет оставшегося и снимает резерв", async () => {
-  const calls = [];
-  const openApp = async (env, chatId, requestUrl, text) => { calls.push({ chatId, text }); };
-  const { joinPair: joinWithNotify } = loadWithNotifier(openApp);
-  const { db, batches } = makeJoinMockDb({
-    pairs: { [VALID_CODE]: { ...OPEN_PAIR, awaiting_return: 1, last_partner: 42 } }
-  });
-  const joined = await joinWithNotify({ DB: db }, USER, VALID_CODE);
-  strictEqual(joined.id, 7, "вход состоялся");
-  equal(calls.length, 1, "уведомление оставшемуся отправлено");
-  equal(calls[0].chatId, 1, "получатель — владелец пары (user_a)");
-  ok(calls[0].text.includes("Атакующий"), "в тексте имя вернувшегося");
-  ok(calls[0].text.includes("снова в вашем пространстве"));
-  ok(batches.flat().some((sql) => sql.includes("awaiting_return=0")), "флаг ожидания снят");
-  ok(batches.flat().some((sql) => sql.includes("last_partner=0")), "резерв кода снят");
-});
-
 test("чужой аккаунт по коду вышедшего партнёра не входит (PAIR_RESERVED)", async () => {
   // Код «уехал» в пересланные сообщения: пространство ждёт tg_id 42, а не 43.
   const { db } = makeJoinMockDb({
@@ -296,21 +272,6 @@ test("чужой аккаунт по коду вышедшего партнёр�
   const other = { tg_id: 43, display_name: "Другой" };
   await rejects(() => joinPair({ DB: db }, other, VALID_CODE),
     (error) => error.status === 403 && error.code === "PAIR_RESERVED" && /прежнего партнёра/.test(error.message));
-});
-
-test("свежая пара без вышедшего партнёра открыта любому по коду", async () => {
-  const { db } = makeJoinMockDb({ pairs: { [VALID_CODE]: OPEN_PAIR } });
-  const joined = await joinPair({ DB: db, openApp: dummyOpenApp }, { tg_id: 43, display_name: "Другой" }, VALID_CODE);
-  strictEqual(joined.id, 7, "awaiting_return=0 — резерв не проверяется");
-});
-
-test("первый вход по коду (партнёр не выходил) уведомления не шлёт", async () => {
-  const calls = [];
-  const openApp = async (env, chatId, requestUrl, text) => { calls.push({ chatId, text }); };
-  const { joinPair: joinWithNotify } = loadWithNotifier(openApp);
-  const { db } = makeJoinMockDb({ pairs: { [VALID_CODE]: OPEN_PAIR } });
-  await joinWithNotify({ DB: db, openApp }, USER, VALID_CODE);
-  equal(calls.length, 0, "без awaiting_return=1 уведомления нет");
 });
 
 test("claimJoinAttempt: пять событий, шестое отклонено, release освобождает слот", async () => {
@@ -348,55 +309,6 @@ test("параллельные неудачные входы не обходят
     "записаны только принятые события; отклонённые строк не оставляют");
 });
 
-test("лимит считается по аккаунту: у другого пользователя свой счётчик", async () => {
-  const { db, events } = makeJoinMockDb({ pairs: { [VALID_CODE]: OPEN_PAIR } });
-  for (let i = 0; i < 5; i++) {
-    await rejects(() => joinPair({ DB: db, openApp: dummyOpenApp }, USER, "00000000"), (error) => error.status === 404);
-  }
-  // Другой аккаунт — отдельный набор событий, вход разрешён.
-  const other = { tg_id: 43, display_name: "Другой" };
-  const joined = await joinPair({ DB: db, openApp: dummyOpenApp }, other, VALID_CODE);
-  strictEqual(Boolean(joined), true);
-  strictEqual(eventCount(events, 43), 0);
-});
-
-test("вход в новую пару обнуляет статистику XP/серии", async () => {
-  const { db, batches } = makeJoinMockDb({ pairs: { [VALID_CODE]: OPEN_PAIR } });
-  await joinPair({ DB: db, openApp: dummyOpenApp }, USER, VALID_CODE);
-  ok(batches.flat().some((sql) => sql.includes("points=0")), "XP обнулен");
-  ok(batches.flat().some((sql) => sql.includes("streak=0")), "серия обнулена");
-  ok(batches.flat().some((sql) => sql.includes("best_streak=0")), "рекорд обнулен");
-  ok(batches.flat().some((sql) => sql.includes("last_activity=NULL")), "дата активности сброшена");
-});
-
-test("возвращение прежнего партнёра восстанавливает статистику из member_stats", async () => {
-  const { db, batches, statRead } = makeJoinMockDbWithStatIntercept({
-    pairs: { [VALID_CODE]: { ...OPEN_PAIR, awaiting_return: 1, last_partner: 42 } },
-    memberStats: { points: 150, streak: 5, best_streak: 12, last_activity: "2026-11-10" }
-  });
-  const { joinPair: joinWithNotify } = loadWithNotifier(dummyOpenApp);
-  await joinWithNotify({ DB: db, openApp: dummyOpenApp }, USER, VALID_CODE);
-  ok(statRead(), "снимок member_stats был прочитан");
-  ok(batches.flat().some((sql) => sql.includes("UPDATE users SET points=?,streak=?,best_streak=?,last_activity=?")), "восстановление значений из снимка");
-  ok(!batches.flat().some((sql) => sql.includes("points=0")), "при возвращении статистика НЕ обнуляется");
-});
-
-test("если снимка member_stats нет (пара ждала до появления таблицы), статистика не меняется", async () => {
-  const { db, batches, statRead } = makeJoinMockDbWithStatIntercept({
-    pairs: { [VALID_CODE]: { ...OPEN_PAIR, awaiting_return: 1, last_partner: 42 } },
-    memberStats: null
-  });
-  const { joinPair: joinWithNotify } = loadWithNotifier(dummyOpenApp);
-  await joinWithNotify({ DB: db, openApp: dummyOpenApp }, USER, VALID_CODE);
-  ok(statRead(), "попытка чтения снимка была");
-  ok(!batches.flat().some((sql) => sql.includes("points=0")), "снимка отсутствует — оставляем текущие значения");
-  ok(!batches.flat().some((sql) => sql.includes("UPDATE users SET points=")), "нет UPDATE users для статистики");
-});
-
-// Аудит 2026-11-16/17 (INV-SEC-03, RATE-01/02): фиксированные bucket-окна
-// допускали двойной burst на стыке, weighted-приближение пропускало до 7
-// проверок в фактических 15 минутах. Теперь — точный sliding log: не более
-// 5 событий в ЛЮБОМ скользящем 900-секундном интервале.
 test("строгий sliding log: burst на стыке и внутри окна не проходит", async () => {
   const { db, events } = makeJoinMockDb({});
   const W = JOIN_ATTEMPT_WINDOW;

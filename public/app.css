@@ -3560,114 +3560,18 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
   }
 }
 
-/* ASCII-вложение записи дневника: оригинал фото не хранится, в базе —
-   только моноширинный текст. pre сохраняет пробелы (white-space: pre).
-   В окне чтения вложение показывается полноширинно, без рамки, подложки
-   и внутренней прокрутки: ограничений высоты нет, длинная картинка
-   скроллится вместе с содержимым диалога (.sheet-dialog). Размер символов
-   подгоняет fitMemoryAsciiArt() по фактической ширине обёртки. */
-.memory-ascii-wrap {
-  width: 100%;
-  max-width: 100%;
-  box-sizing: border-box;
-  margin: 10px 0 12px;
-}
-
-.memory-ascii-art {
-  width: 100%;
-  max-width: 100%;
-  box-sizing: border-box;
-  margin: 0;
-  white-space: pre;
-  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.15;
-  color: var(--text);
-}
-
-/* Значок вложения (скрепка) в строке автора/даты карточки: SVG в общем
-   стиле иконок приложения, наследует цвет меты, не увеличивает высоту
-   строки и выравнивается по центру соседей .item-meta. */
-.memory-attachment {
-  display: inline-flex;
-  align-items: center;
-  line-height: 1;
-  opacity: 0.85;
-}
-
-.memory-ascii-peek {
-  margin: 8px 0 0;
-  max-height: 4.6em;
-  overflow: hidden;
-  white-space: pre;
-  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  font-size: 10px;
-  line-height: 1.15;
-  color: var(--muted, inherit);
-  opacity: 0.85;
-}
-
-/* Пунктирный разделитель над блоком убран (решение владельца 2026-11-22):
-   блок отделяется только отступом, как остальные поля диалога. */
-.ascii-block {
-  margin-top: 12px;
-}
-
-.ascii-note {
-  margin: 8px 0 0;
-  font-size: 12px;
-  color: var(--muted, inherit);
-  opacity: 0.8;
-}
-
-.ascii-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  margin-top: 8px;
-}
-
-.ascii-palette {
-  font: inherit;
-  font-size: 13px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line, rgba(127, 127, 127, 0.3));
-  background: var(--surface, transparent);
-  color: inherit;
-}
-
-.ascii-quality {
-  font: inherit;
-  font-size: 13px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line, rgba(127, 127, 127, 0.3));
-  background: var(--surface, transparent);
-  color: inherit;
-}
-
-.memory-ascii-preview {
-  margin: 8px 0;
-  padding: 10px;
-  max-height: 260px;
-  overflow: auto;
-  white-space: pre;
-  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  font-size: 10px;
-  line-height: 1.15;
-  background: var(--surface-2, rgba(127, 127, 127, 0.08));
-  border: 1px solid var(--line, rgba(127, 127, 127, 0.18));
-  border-radius: 10px;
-}
-
-.ascii-status {
-  margin: 6px 0 0;
-  font-size: 12px;
-  color: var(--muted, inherit);
-  opacity: 0.85;
-}
-
-.ascii-status.is-error { color: var(--danger, #d33); opacity: 1; }
-.ascii-status.is-warn { color: var(--muted, inherit); }
+/* Оригинальные фотографии дневника: показываем сохранённый файл без
+   перекодирования; размер подгоняется только адаптивно через CSS. */
+.memory-photo { margin: 10px 0 14px; }
+.memory-photo-img { display: block; max-width: 100%; height: auto; border-radius: 14px; }
+.memory-photo-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 13px; opacity: 0.8; }
+.photo-block { margin: 12px 0 2px; }
+.photo-note { margin: 8px 0 0; font-size: 12px; opacity: 0.7; line-height: 1.4; }
+.photo-meta { margin: 6px 0; font-size: 13px; opacity: 0.8; }
+.photo-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.photo-preview { margin-top: 6px; }
+.photo-preview img { display: block; max-width: 100%; max-height: 280px; height: auto; border-radius: 12px; object-fit: contain; }
+.photo-status { margin: 8px 0 0; font-size: 13px; min-height: 1.2em; opacity: 0.85; }
+.photo-status.is-error { color: var(--danger, #d33); opacity: 1; }
+.photo-status.is-warn { color: var(--muted, inherit); }
+.photo-download { text-decoration: none; font-size: 13px; }

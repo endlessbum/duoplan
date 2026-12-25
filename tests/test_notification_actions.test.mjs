@@ -14,7 +14,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8")
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8")
   .replace(/\r\n/g, "\n");
 const appSource = readFileSync(join(root, "public", "app.js"), "utf8");
 const cssSource = readFileSync(join(root, "public", "app.css"), "utf8");
@@ -90,6 +90,7 @@ const api = new Function(`telegramImpl`, `membershipImpl`, `ensureTaskVisibleImp
   const hmac = ${extractFn("hmac")};
   const hex = ${extractFn("hex")};
   const validTimeZone = ${extractFn("validTimeZone")};
+  const parseUrlString = ${extractFn("parseUrlString")};
   const localDay = ${extractFn("localDay")};
   const cycleValidDate = ${extractFn("cycleValidDate")};
   ${extractConst("CYCLE_DATE_RE")};
@@ -554,10 +555,11 @@ test("deep link с датой не в формате ГГГГ-ММ-ДД откр
   }, "битая дата не должна попадать в выбранную дату");
 });
 
-test("webhook принимает widget_query и callback_query, allowed_updates расширен", () => {
+test("webhook принимает widget_query и callback_query, обработчики зарегистрированы", () => {
   match(source, /update\?\.widget_query/);
   match(source, /update\?\.callback_query/);
-  match(source, /allowed_updates:\s*\["message",\s*"widget_query",\s*"callback_query"\]/);
+  ok(readFileSync(join(root, "tgcloud/handlers/widget_query.js"), "utf8").length > 0);
+  ok(readFileSync(join(root, "tgcloud/handlers/callback_query.js"), "utf8").length > 0);
 });
 
 

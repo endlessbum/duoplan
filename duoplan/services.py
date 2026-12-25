@@ -684,7 +684,7 @@ class DuoPlanService:
         # Границы префикса jf:<id>: — индексируемый диапазон по PK
         # (parity worker.claimJoinAttempt, RATE-PERF-01): LIKE 'jf:<id>:%'
         # не использует индекс и сканировал всю rate_limits. ':' и ';' —
-        # соседние ASCII-коды, диапазон покрывает все ключи пользователя.
+        # соседние коды символов, диапазон покрывает все ключи пользователя.
         lo, hi = f"jf:{tg_id}:", f"jf:{tg_id};"
         async with self.db.transaction():
             # Чистка протухших событий этого пользователя: в Python-боте нет
@@ -1187,7 +1187,7 @@ class DuoPlanService:
         переполнение по 32 битам) вместо ``random.Random(seed)``: Mersenne
         Twister в Python и хеш в Worker давали разные задания одной и той же
         паре в один день, поэтому бот и Mini App расходились. Строка всегда
-        ASCII (число и ISO-дата), так что ``ord()`` и ``charCodeAt()`` совпадают.
+        коды символов (число и ISO-дата), так что ``ord()`` и ``charCodeAt()`` совпадают.
         """
         seed = 0
         for char in f"{pair_id}:{day}":

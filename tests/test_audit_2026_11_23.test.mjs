@@ -10,12 +10,13 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { TRIGGERS } from "../tgcloud/lib/triggers-defs.js";
 import { deepStrictEqual, equal, ok, rejects } from "node:assert/strict";
 import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
 
 function extractBraced(declaration) {
@@ -44,6 +45,7 @@ function createD1() {
   for (const file of readdirSync(join(root, "migrations")).filter((f) => f.endsWith(".sql")).sort()) {
     db.exec(readFileSync(join(root, "migrations", file), "utf8"));
   }
+  for (const trigger of TRIGGERS) db.exec(trigger.sql);
   const wrap = (sql, args = []) => ({
     async first() {
       const row = db.prepare(sql).get(...args);
@@ -88,8 +90,8 @@ function seed(env) {
     .run(777, "partner", "Partner", 1, 1);
   db.prepare("INSERT INTO pairs(id,code,name1,name2,user_a,user_b,started_at,timezone,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
     .run(1, "ABCD", "Owner", "Partner", 1, 777, "2026-01-01", "Europe/Moscow", 1, 1);
-  db.prepare("INSERT INTO pair_members(tg_id,pair_id,role,joined_at) VALUES(?,?,?,?)").run(1, 1, "a", 1);
-  db.prepare("INSERT INTO pair_members(tg_id,pair_id,role,joined_at) VALUES(?,?,?,?)").run(777, 1, "b", 1);
+  db.prepare("INSERT OR IGNORE INTO pair_members(tg_id,pair_id,role,joined_at) VALUES(?,?,?,?)").run(1, 1, "a", 1);
+  db.prepare("INSERT OR IGNORE INTO pair_members(tg_id,pair_id,role,joined_at) VALUES(?,?,?,?)").run(777, 1, "b", 1);
 }
 
 let currentTgId = 1;
@@ -111,6 +113,7 @@ const bundle = new Function(
     extractBraced("function validateSchema"),
     extractBraced("function textField"),
     extractBraced("function moneyAmount"),
+    extractBraced("function parseUrlString"),
     extractBraced("function wishUrl"),
     extractBraced("function validDate"),
     extractBraced("function optionalDay"),

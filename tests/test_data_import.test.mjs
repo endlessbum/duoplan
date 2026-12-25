@@ -18,7 +18,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -51,15 +51,12 @@ const buildApi = new Function(
     extractLine("const APP_VERSION"),
     extractLine("const ACCENT_KEYS"),
     extractLine("const STATE_ACTIVE_LIMIT"),
-    extractLine("const ASCII_ART_MAX_COLUMNS = 144"),
-    extractLine("const ASCII_ART_MAX_ROWS = 120"),
-    extractLine("const ASCII_ART_MAX_LENGTH = 18000"),
     extractBraced("function validateSchema"),
     extractBraced("function textField"),
     extractBraced("function validDate"),
     extractBraced("function optionalTime"),
     extractBraced("function showYearsValue"),
-    extractBraced("function validateAsciiArt"),
+    extractBraced("function parseUrlString"),
     extractBraced("function wishUrl"),
     extractLine("const CONTACT_MAX_PHONES"),
     extractBraced("function contactNormalizePhone"),
@@ -377,8 +374,9 @@ test("Фло: одинаковые названия связываются по 
     ] } }
   });
   await callImport(env0);
+  const medIds = insertsFor(env0, "cycle_meds").map((q) => q.args[0]);
   const logs = env0.queries.filter((q) => q.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
-  deepStrictEqual(logs.map((q) => q.args[0]), [1001, 1002]);
+  deepStrictEqual(logs.map((q) => q.args[0]), medIds);
 });
 
 test("Фло: старый файл с неоднозначным названием курса пропускает мед-лог", async () => {
@@ -414,7 +412,7 @@ test("Фло: мед-лог до курса в массиве связывает
   });
   await callImport(env0);
   const log = env0.queries.find((query) => query.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
-  equal(log.args[0], 1001);
+  equal(log.args[0], insertsFor(env0, "cycle_meds")[0].args[0]);
 });
 
 test("Фло: мед-лог ссылается на препарат из той же поставки", async () => {
@@ -431,7 +429,7 @@ test("Фло: мед-лог ссылается на препарат из той
   deepStrictEqual(medInsert.args.slice(1, 4), [777, "Эстроген", "2 мг"], "доза должна восстанавливаться отдельным полем");
   const logInsert = env0.queries.find((q) => q.sql.includes("INSERT OR IGNORE INTO cycle_med_logs"));
   ok(logInsert, "мед-лог не вставлен");
-  equal(logInsert.args[0], 1001, "med_id не ссылается на препарат из поставки");
+  equal(logInsert.args[0], medInsert.args[0], "med_id не ссылается на препарат из поставки");
   deepStrictEqual(response.data.counts, { cycle: 2 });
 });
 
@@ -464,9 +462,7 @@ test("SOLO-доступ: импорт разрешён без партнёра",
   ok(source.includes('"/api/data/import"'), "импорт не добавлен в SOLO_ALLOWED_PATHS");
 });
 
-// B14: весь импорт — одна транзакция D1. Ни один неуспешный statement не
-// должен оставлять ранее вставленные секции; клиент видит общую ошибку.
-test("B14: зависимые секции фиксируются одним batch без отдельных run()", async () => {
+test("B14: импорт не использует batch() и фиксирует строки безопасными run()", async () => {
   const env0 = makeApiEnv({
     pair: { id: 3, timezone: "Europe/Moscow" }, gender: "female",
     body: { sections: {
@@ -479,21 +475,7 @@ test("B14: зависимые секции фиксируются одним bat
     } }
   });
   const response = await callImport(env0);
-  equal(env0.counters.batches, 1, "импорт должен быть одним batch");
-  equal(env0.counters.runs, 0, "не должно быть отдельного .run() на каждую строку");
+  equal(env0.counters.batches, 0, "импорт не должен полагаться на batch");
+  ok(env0.counters.runs >= 4, "строки фиксируются отдельными run()");
   deepStrictEqual(response.data.counts, { plans: 1, contacts: 1, cycle: 2 });
-});
-
-test("B14: ошибка последнего statement отменяет весь импорт", async () => {
-  const env0 = makeApiEnv({
-    pair: { id: 3, timezone: "Europe/Moscow" },
-    body: { sections: {
-      plans: [{ title: "План", day: "2027-01-01", created_at: 1 }],
-      contacts: [{ name: "Маша", phones: "+7 900 000-00-00" }]
-    } },
-    batchError: "SQLITE_CONSTRAINT"
-  });
-  await rejects(callImport(env0), (error) => error.message === "SQLITE_CONSTRAINT");
-  equal(env0.counters.batches, 1, "все записи должны идти в одной транзакции");
-  equal(env0.counters.runs, 0, "отдельные .run() не участвуют в импорте");
 });

@@ -46,7 +46,7 @@ async def cycle_reminder_loop(db, bot, service) -> None:
 WEBHOOK_HINT = (
     "Для этого BOT_TOKEN уже установлен webhook ({url}).\n"
     "Long polling не запускаю: одновременно webhook и polling конфликтуют (Telegram 409) "
-    "и ломают Cloudflare Worker / Mini App.\n"
+    "и ломают Telegram Serverless Mini App.\n"
     "Если бот должен работать локально, сначала снимите webhook (deleteWebhook), "
     "иначе используйте Worker."
 )

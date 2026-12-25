@@ -1,7 +1,9 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 import { db } from 'sdk';
 import apiEndpoint from '../endpoints/api.js';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const row = await db.get('SELECT * FROM users WHERE tg_id = :p1', { ':p1': 1218491598 });
   const tgUser = { id: row.tg_id, first_name: row.display_name, username: row.username || undefined, photo_url: row.photo_url || undefined };
   const res = await apiEndpoint(

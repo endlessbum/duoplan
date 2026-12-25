@@ -12,7 +12,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -47,6 +47,8 @@ const buildWorker = new Function(
     extractBraced("function localDay"),
     extractBraced("function validTimeZone"),
     extractBraced("async function callbackSignature"),
+    extractBraced("function parseUrlString"),
+    extractBraced("function parseUrlString"),
     extractBraced("function actionTargetUrl"),
     extractBraced("function actionResultText"),
     extractBraced("async function consumeActionTokenGroup"),
@@ -63,7 +65,7 @@ const W = buildWorker(stubMembership, stubTelegram, stubLocalDay);
 
 // Мок БД: prepare/bind записываются, batch может падать (гонка кода пары),
 // first() для updateWidgetChatData возвращает управляемую строку.
-function makeDb({ batchFails = false, widgetRow = undefined } = {}) {
+function makeDb({ batchFails = false, runFails = false, widgetRow = undefined } = {}) {
   const calls = { prepare: [], binds: [], batches: [], runs: [] };
   const db = {
     prepare(sql) {
@@ -75,7 +77,7 @@ function makeDb({ batchFails = false, widgetRow = undefined } = {}) {
             sql, args,
             async first() { return widgetRow ?? null; },
             async all() { return { results: [] }; },
-            async run() { calls.runs.push({ sql, args }); return { meta: { changes: 1 } }; }
+            async run() { if (runFails) throw new Error("UNIQUE constraint failed: pairs.code"); calls.runs.push({ sql, args }); return { meta: { changes: 1 } }; }
           };
         },
         async first() { return widgetRow ?? null; },
@@ -107,51 +109,54 @@ test("createPair: существующее членство возвращает
   deepStrictEqual(calls.batches, [], "batch не выполняется");
 });
 
-test("createPair: batch из трёх операторов, код — 8 hex-символов в верхнем регистре", async () => {
+test("createPair: один INSERT pairs, код — 8 hex-символов; связи создаёт триггер", async () => {
   const created = { id: 1, user_a: 42 };
   let membershipCalls = 0;
   const { db, calls } = makeDb();
   const w = buildWorker(async () => (++membershipCalls === 1 ? null : created), stubTelegram, stubLocalDay);
   const result = await w.createPair({ DB: db }, { tg_id: 42, display_name: "Аня", timezone: "Europe/Moscow" });
   equal(result, created);
-  equal(calls.batches.length, 1, "создание — один batch");
-  const ops = calls.batches[0];
-  equal(ops.length, 3, "INSERT pairs + INSERT pair_members + UPDATE users");
-  const [code, name, ownerId, day, tz] = ops[0].args;
+  equal(calls.runs.length, 1, "создание — одна SQL-команда");
+  const run = calls.runs[0];
+  ok(run.sql.includes("INSERT INTO pairs"), "вставка пары");
+  const [code, name, ownerId, day, tz] = run.args;
   match(code, /^[A-F0-9]{8}$/, "код 8 hex-символов в верхнем регистре");
   equal(name, "Аня");
   equal(ownerId, 42);
-  // localDay считает по реальным часам — дата в тесте не фиксируется,
-  // иначе проверка ломалась при каждом переходе суток.
   equal(day, new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()), "started_at — местный день владельца");
   equal(tz, "Europe/Moscow");
-  ok(ops[1].sql.includes("pair_members"), "членство в паре");
-  ok(ops[2].sql.includes("points=0,streak=0,best_streak=0"), "личная история обнуляется атомарно");
+  ok(!calls.runs.some(r => r.sql.includes("pair_members")), "членство создаёт триггер, а не отдельный запрос");
 });
 
 test("createPair: гонка кода — членство от конкурентного isolate возвращается без ошибки", async () => {
   const raced = { id: 9, user_a: 42 };
   let call = 0;
-  const { db, calls } = makeDb({ batchFails: true });
+  const { db, calls } = makeDb({ runFails: true });
   const w = buildWorker(async () => (++call === 1 ? null : raced), stubTelegram, stubLocalDay);
   const result = await w.createPair({ DB: db }, { tg_id: 42, display_name: "Аня" });
   equal(result, raced, "raced-пара — источник истины");
-  equal(calls.batches.length, 1, "после успешной проверки raced повторов нет");
+  equal(calls.runs.length, 0, "успешная raced-проверка не делает лишних INSERT");
 });
 
-// Три неудачи: последняя попытка перебрасывает сырую ошибку batch
-// (HttpError PAIR_CREATE_FAILED после цикла недостижима — attempt===2
-// всегда бросает раньше), фактическое поведение и покрываем.
-test("createPair: три неудачи — сырая ошибка batch после трёх попыток", async () => {
-  const { db, calls } = makeDb({ batchFails: true });
+test("createPair: три неудачи — сырая ошибка после трёх попыток", async () => {
+  const { db, calls } = makeDb({ runFails: true });
+  let attempts = 0;
+  const dbWrap = {
+    ...db,
+    prepare(sql) {
+      const st = db.prepare(sql);
+      return {
+        ...st,
+        bind(...args) { attempts += 1; return st.bind(...args); },
+      };
+    },
+  };
   const w = buildWorker(stubMembership, stubTelegram, stubLocalDay);
   await rejects(
-    w.createPair({ DB: db }, { tg_id: 42, display_name: "Аня" }),
+    w.createPair({ DB: dbWrap }, { tg_id: 42, display_name: "Аня" }),
     /UNIQUE constraint failed: pairs\.code/
   );
-  equal(calls.batches.length, 3, "три попытки генерации кода");
-  const codes = calls.batches.map(batch => batch[0].args[0]);
-  ok(new Set(codes).size === 3, "каждая попытка — новый код");
+  equal(attempts, 3, "три попытки генерации кода");
 });
 
 // ---------- callbackSignature ----------

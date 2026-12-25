@@ -44,7 +44,7 @@ function openWith(config) {
   const run = new Function(
     "config", "dialogSubmit", "dialogCancel", "dialogForm", "hideDialogError",
     "hideDialogCloseConfirm",
-    `let dialogDirty = false; let dialogAsciiInitialMode = null;\n${fragment}`
+    `let dialogDirty = false; let dialogPhotoInitialMode = null;\n${fragment}`
   );
   run(
     config,

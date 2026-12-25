@@ -41,7 +41,12 @@ test("PKG-AGENT-01/SCRIPT-MODULE-01: упаковщик — .mjs и включа
     writeFileSync(join(tmp, ".dev.vars"), "BOT_TOKEN=secret\n");
     mkdirSync(join(tmp, "public"), { recursive: true });
     writeFileSync(join(tmp, "public", "app.js"), "// app\n");
-    writeFileSync(join(tmp, "worker.js"), "// worker\n");
+    writeFileSync(join(tmp, "tgcloud.jsonc"), "{}\n");
+    mkdirSync(join(tmp, "tgcloud", "lib"), { recursive: true });
+    writeFileSync(join(tmp, "tgcloud", "lib", "env.js"), "// env\n");
+    writeFileSync(join(tmp, "tgcloud", "lib", "worker.js"), "// worker\n");
+    mkdirSync(join(tmp, ".tgcloud"), { recursive: true });
+    writeFileSync(join(tmp, ".tgcloud", "credentials"), "secret\n");
     execFileSync("node", [scriptPath], { cwd: tmp, stdio: "pipe" });
 
     const list = execFileSync(
@@ -51,8 +56,9 @@ test("PKG-AGENT-01/SCRIPT-MODULE-01: упаковщик — .mjs и включа
     );
     const names = list.trim().split(/\r?\n/).map(n => n.replace(/\\/g, "/"));
     ok(names.includes("AGENTS.md"), "AGENTS.md попал в архив");
-    ok(names.includes("worker.js") && names.includes("public/app.js"), "код в архиве");
-    ok(!names.some(n => n === ".env" || n === ".dev.vars" || n.endsWith(".pyc")), "секреты и кэши исключены");
+    ok(names.includes("tgcloud/lib/worker.js") && names.includes("public/app.js"), "код в архиве");
+    ok(names.includes("tgcloud.jsonc") && names.includes("tgcloud/lib/env.js"), "Serverless-рантайм попал в архив");
+    ok(!names.some(n => n === ".env" || n === ".dev.vars" || n.endsWith(".pyc") || n.includes(".tgcloud/")), "секреты и кэши исключены");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -31,7 +31,7 @@ function extractBracedFrom(source, declaration) {
 // ------------------------------------------------------------------
 // worker.js: richToHtml (parse_mode HTML)
 // ------------------------------------------------------------------
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const loadWorkerRich = new Function(
   [
     'const DEFAULT_TZ = "Europe/Moscow";',

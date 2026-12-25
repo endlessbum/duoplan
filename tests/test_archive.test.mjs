@@ -12,7 +12,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8")
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8")
   .replace(/\r\n/g, "\n");
 
 function extractBraced(declaration) {

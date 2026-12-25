@@ -13,7 +13,8 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const appSource = readFileSync(join(root, "public/app.js"), "utf8");
-const workerSource = readFileSync(join(root, "worker.js"), "utf8");
+const triggerSource = readFileSync(join(root, "tgcloud/lib/triggers-defs.js"), "utf8");
+const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(text, declaration) {
   const start = text.indexOf(declaration);
@@ -160,7 +161,7 @@ test("маршруты копилок зарегистрированы в вор
   ok(workerSource.includes('"/api/savings"'), "нет POST /api/savings");
   ok(workerSource.includes("/history$"), "нет GET истории пополнений");
   ok(workerSource.includes('kind=\'shared\' OR created_by=?'), "личные копилки не фильтруются по автору");
-  ok(workerSource.includes("UPDATE savings SET collected=collected+?"), "collected не растёт транзакционно");
+  ok(triggerSource.includes("UPDATE savings") && triggerSource.includes("collected = collected + NEW.amount"), "collected не растёт в триггере взноса");
   ok(workerSource.includes("INSERT INTO savings_deposits"), "нет записи в историю пополнений");
   ok(workerSource.includes("savings: { title"), "нет PATCH-схемы копилки");
 });
@@ -192,10 +193,10 @@ test("moneyAmount: дробная сумма — 400, данные не иска
 // (BUG-2A-01): guard collected<target перенесён в UPDATE — заполненная
 // копилка не пополняется даже прямым запросом.
 test("deposit: UPDATE решает 404/409 SAVING_FULL, история согласована атомарно", () => {
-  ok(workerSource.includes("UPDATE savings SET collected=collected+? WHERE id=? AND pair_id=? AND collected<target"),
-    "UPDATE должен захватывать только незавершённую копилку");
-  ok(workerSource.includes("INSERT INTO savings_deposits(saving_id,tg_id,amount,created_at) SELECT ?,?,?,? WHERE (SELECT changes())>0"),
-    "INSERT истории не должен писать строку, если UPDATE не захватил копилку");
-  ok(workerSource.includes('throw new HttpError(409, "Копилка уже заполнена — увеличьте цель, чтобы продолжить копить", "SAVING_FULL")'),
+  ok(triggerSource.includes("BEFORE INSERT ON savings_deposits") && triggerSource.includes("SAVING_NOT_DEPOSITABLE"),
+    "взнос в заполненную копилку должен блокироваться триггером");
+  ok(triggerSource.includes("AFTER INSERT ON savings_deposits") && triggerSource.includes("collected = collected + NEW.amount"),
+    "collected должен расти вместе с историей взносов");
+  ok(workerSource.includes('SAVING_FULL'),
     "заполненная копилка должна отвечать 409 SAVING_FULL, отличимым от 404");
 });

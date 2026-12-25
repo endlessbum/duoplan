@@ -1,8 +1,10 @@
+import { requireTestWrite } from '../lib/test-guard.js';
 
 import { db } from 'sdk';
 import { sql } from 'sdk/db';
 
-export default async function () {
+export default async function (input) {
+  await requireTestWrite(input);
   const source = 'duoplan_probe_atomic_source_20261222_v2';
   const audit = 'duoplan_probe_atomic_audit_20261222_v2';
   const totals = 'duoplan_probe_atomic_totals_20261222_v2';

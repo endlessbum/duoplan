@@ -11,7 +11,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const worker = readFileSync(join(root, "worker.js"), "utf8");
+const worker = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 const app = readFileSync(join(root, "public/app.js"), "utf8");
 
 function makeExtract(source) {

@@ -16,7 +16,7 @@ import { test } from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const appJs = readFileSync(join(root, "public", "app.js"), "utf8");
-const workerJs = readFileSync(join(root, "worker.js"), "utf8");
+const workerJs = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 const start = appJs.indexOf("  const API_ERROR_HINTS = {");
 const end = appJs.indexOf("  function handleRequestError(error)", start);

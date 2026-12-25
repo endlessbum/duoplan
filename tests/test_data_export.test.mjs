@@ -14,7 +14,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -125,7 +125,7 @@ test("exportSections: составы валидируются по ключу и
 // ------------------------------------------------------------------
 const buildApi = new Function(
   "json", "ensureSchemaOnce", "telegramUser", "validTimeZone", "ensureUser",
-  "rateLimit", "readJson", "state", "membership", "ownerIds", "telegramForm",
+  "rateLimit", "readJson", "state", "membership", "ownerIds", "telegramForm", "InputFile",
   [
     extractBraced("class HttpError"),
     extractLine("const now = "),
@@ -210,7 +210,8 @@ function makeApiEnv({ pair, rows = {}, body = {}, tgId = 777 }) {
     async (env, method, form) => {
       uploads.push({ env, method, form });
       return { ok: true };
-    }
+    },
+    class InputFile { constructor(bytes, name, options = {}) { this.bytes = bytes; this.name = name; this.type = options.type; } async text() { return new TextDecoder().decode(this.bytes); } }
   );
   return { api, env: { DB: db }, queries, request, uploads };
 }

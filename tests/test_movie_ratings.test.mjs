@@ -12,7 +12,7 @@ import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const source = readFileSync(join(root, "worker.js"), "utf8");
+const source = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
 
 function extractBraced(declaration) {
   const start = source.indexOf(declaration);
@@ -61,6 +61,9 @@ function makeMovieDb({ movie = { id: 5, watched: 0 } } = {}) {
         },
         async first() {
           return sql.startsWith("SELECT id,watched FROM movies") ? movie : null;
+        },
+        async all() {
+          return { results: [] };
         },
         async run() {
           calls.push({ sql, args: stmt.args });
@@ -118,9 +121,10 @@ test("«Оценить» на просмотренном — upsert оценки
 test("возврат в «Хотим посмотреть» сбрасывает оценки", async () => {
   const { db, calls } = makeMovieDb({ movie: { id: 5, watched: 1 } });
   equal(await itemRoute({ DB: db }, PAIR, USER, "POST", "/api/movies/5/unwatched", {}), true);
-  equal(calls.length, 2);
-  ok(calls[0].sql.startsWith("DELETE FROM movie_ratings"), "оценки не удалены");
-  ok(calls[1].sql.startsWith("UPDATE movies SET watched=0"), "фильм не вернулся в список");
+  const del = calls.find((c) => c.sql.startsWith("DELETE FROM movie_ratings"));
+  const upd = calls.find((c) => c.sql.startsWith("UPDATE movies SET watched=0"));
+  ok(del, "оценки не удалены");
+  ok(upd, "фильм не вернулся в список");
 });
 
 test("возврат уже открытого фильма — 409", async () => {

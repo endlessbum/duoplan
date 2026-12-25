@@ -2042,217 +2042,161 @@
     `;
   }
 
-  // ASCII-вложение дневника: фото конвертируется локально (ascii-converter.js),
-  // на сервер уходит только готовый текст в memories.ascii_art. Состояние
-  // диалога — dialogContext.ascii: mode "none"|"set"|"delete"|"keep",
-  // art — сгенерированная строка, file — исходник для перегенерации палитры.
-  function asciiPaletteSelectHtml(selected) {
-    const conv = globalThis.AsciiConverter;
-    const keys = conv?.PALETTE_KEYS || ["detail", "classic", "blocks"];
-    const names = { detail: "Детальная", classic: "Классическая", blocks: "Блоки" };
-    return `<select class="ascii-palette" data-ascii-palette aria-label="Палитра ASCII">${keys.map((k) =>
-      `<option value="${k}"${k === selected ? " selected" : ""}>${names[k] || k}</option>`).join("")}</select>`;
+  // Оригинальные фотографии дневника: файл уходит на сервер без
+  // перекодирования и хранится там BLOB-ом; клиент лишь читает байты в base64
+  // для передачи через JSON-мост Mini App. Состояние диалога — dialogContext.photo:
+  // mode "none"|"keep"|"set"|"delete", file, dataUrl, dataBase64, filename,
+  // mimeType, size, hadPhoto.
+  const PHOTO_MAX_BYTES = 8 * 1024 * 1024;
+  const PHOTO_MIME_BY_EXT = {
+    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
+    gif: "image/gif", heic: "image/heic", heif: "image/heif"
+  };
+
+  function photoMimeForFile(file) {
+    const ext = String(file?.name || "").split(".").pop().toLowerCase();
+    return file?.type && file.type.startsWith("image/") ? file.type : (PHOTO_MIME_BY_EXT[ext] || "");
   }
 
-  function asciiQualitySelectHtml(selected) {
-    const conv = globalThis.AsciiConverter;
-    const presets = conv?.QUALITY_PRESETS || {
-      standard: { label: "Обычное" }, high: { label: "Детальное" }, max: { label: "Максимум" }
-    };
-    return `<select class="ascii-quality" data-ascii-quality aria-label="Детализация ASCII">${Object.keys(presets).map((k) =>
-      `<option value="${k}"${k === selected ? " selected" : ""}>${presets[k].label || k}</option>`).join("")}</select>`;
+  function photoSizeLabel(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} МБ`;
+    if (n >= 1024) return `${Math.round(n / 1024)} КБ`;
+    return `${n} Б`;
   }
 
-  // Адаптивный размер шрифта ASCII: чем плотнее сетка, тем мельче символы —
-  // картинка остаётся в ширине экрана без горизонтальной прокрутки.
-  // Моноширинный глиф ~0.6em по ширине; целевая ширина ~320px.
-  function asciiFontSizeFor(art) {
-    const cols = Math.max(1, ...String(art || "").split("\n").map((r) => [...r].length));
-    return Math.max(3, Math.min(11, Math.floor(320 / (cols * 0.6))));
-  }
-
-  // Число колонок ASCII-сетки: максимум длины строки в кодовых точках —
-  // та же метрика, что в asciiFontSizeFor.
-  function asciiColumnsOf(art) {
-    return Math.max(1, ...String(art || "").split("\n").map((r) => [...r].length));
-  }
-
-  // Полноразмерный показ вложения в окне чтения записи: размер символов
-  // считается от фактической ширины обёртки и числа колонок, а не от
-  // фиксированных 320px — картинка занимает всю ширину диалога без
-  // горизонтальной прокрутки, пропорции сетки сохраняются.
-  // Диалог уже имеет вертикальную прокрутку, поэтому ограничения высоты
-  // и собственной прокрутки у вложения нет. Вызывается при открытии
-  // записи и на resize (функция сама no-op, если открытого вложения нет).
-  function fitMemoryAsciiArt() {
-    const wrap = document.querySelector(".memory-ascii-wrap");
-    const pre = wrap?.querySelector(".memory-ascii-art");
-    if (!wrap || !pre) return;
-    const width = wrap.clientWidth;
-    if (!width) return;
-    // Калибруем реальную ширину глифа в этом WebView: у моноширинных шрифтов
-    // отношение ch/em отличается от «книжного» 0.6, из-за чего картинка или
-    // не добирала ширину, или обрезалась. Замер делаем в том же <pre>, чтобы
-    // использовать его Actual font-family/font-size.
-    let glyphRatio = 0.6;
-    try {
-      const probe = document.createElement("span");
-      probe.textContent = "M".repeat(10);
-      probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;";
-      pre.appendChild(probe);
-      const w = probe.getBoundingClientRect().width;
-      const h = parseFloat(getComputedStyle(pre).fontSize) || 11;
-      if (w > 0 && h > 0) {
-        const ratio = w / 10 / h;
-        if (ratio >= 0.3 && ratio <= 1.2) glyphRatio = ratio;
-      }
-      probe.remove();
-    } catch {
-      // В старых WebView getBoundingClientRect на скрытом span может бросить —
-      // остаётся эмпирический коэффициент 0.6.
-    }
-    // Верхний кламп 64 — только от безумных размеров; на обычных экранах
-    // картинка занимает всю ширину wrap. Пропорции сохраняет line-height: 1.15.
-    const size = Math.max(3, Math.min(64, Math.floor(width / (asciiColumnsOf(pre.textContent) * glyphRatio))));
-    pre.style.fontSize = size + "px";
-    // Если после применения шрифта картинка чуть не добрала ширину из‑за
-    // округления до целого px — подгоняем дробным значением.
-    const actual = pre.scrollWidth;
-    if (actual > 0 && actual < width) {
-      pre.style.fontSize = (size * width / actual) + "px";
-    }
-  }
-
-  window.addEventListener("resize", fitMemoryAsciiArt);
-
-  // HTML внутреннего содержимого блока .ascii-block по текущему состоянию.
-  function asciiBlockInnerHtml(state) {
+  function photoBlockInnerHtml(state) {
     const st = state || { mode: "none" };
-    const note = `<p class="ascii-note">Исходное фото не загружается. В дневнике сохранится только ASCII-версия — её увидят оба участника пары.</p>`;
-    const hiddenFile = `<input type="file" accept="image/*" data-ascii-file hidden>`;
-    const peekOf = (art) => String(art || "").split("\n").slice(0, 4).join("\n");
-    if (st.mode === "preview") {
+    const hiddenFile = `<input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" data-photo-file hidden>`;
+    const note = `<p class="photo-note">Фото сохраняется на сервере в исходном виде — без сжатия и изменения разрешения. Его увидят оба участника пары.</p>`;
+    if (st.mode === "set") {
       return hiddenFile + `
-        <div class="ascii-preview" data-ascii-preview><pre class="memory-ascii-preview" data-ascii-art-pre></pre></div>
-        <div class="ascii-toolbar">
-          ${asciiPaletteSelectHtml(st.palette || "detail")}
-          ${asciiQualitySelectHtml(st.quality || "high")}
-          <button type="button" class="secondary" data-ascii-action="ascii-apply">Применить</button>
-          <button type="button" class="secondary" data-ascii-action="ascii-repick">Другое фото</button>
-          <button type="button" class="secondary" data-ascii-action="ascii-cancel-preview">Отмена</button>
+        <div class="photo-preview" data-photo-preview><img src="${esc(st.dataUrl || "")}" alt="Выбранное фото"></div>
+        <p class="photo-meta">${esc(st.filename || "Фото")} · ${esc(photoSizeLabel(st.size))}</p>
+        <div class="photo-toolbar">
+          <button type="button" class="secondary" data-photo-action="replace">Другое фото</button>
+          <button type="button" class="secondary" data-photo-action="remove">Убрать фото</button>
         </div>
         ${note}
-        <p class="ascii-status" data-ascii-status aria-live="polite"></p>`;
-    }
-    if (st.mode === "set" || st.mode === "keep") {
-      return hiddenFile + `
-        <pre class="memory-ascii-peek" data-ascii-peek style="font-size:${asciiFontSizeFor(st.art)}px">${esc(peekOf(st.art))}</pre>
-        <div class="ascii-toolbar">
-          <button type="button" class="secondary" data-ascii-action="ascii-replace">Заменить изображение</button>
-          <button type="button" class="secondary" data-ascii-action="ascii-delete">Удалить изображение</button>
-        </div>
-        ${note}
-        <p class="ascii-status" data-ascii-status aria-live="polite"></p>`;
+        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
     }
     if (st.mode === "delete") {
       return hiddenFile + `
-        <p class="ascii-status is-warn">Изображение будет удалено при сохранении записи.</p>
-        <div class="ascii-toolbar">
-          <button type="button" class="secondary" data-ascii-action="ascii-undo-delete">Вернуть изображение</button>
-          <button type="button" class="secondary" data-ascii-action="ascii-replace">Выбрать другое фото</button>
+        <p class="photo-status is-warn">Фото будет удалено при сохранении записи.</p>
+        <div class="photo-toolbar">
+          <button type="button" class="secondary" data-photo-action="undo-delete">Вернуть фото</button>
+          <button type="button" class="secondary" data-photo-action="replace">Выбрать другое фото</button>
         </div>
         ${note}
-        <p class="ascii-status" data-ascii-status aria-live="polite"></p>`;
+        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
     }
-    // Пояснение про ASCII — под кнопкой (решение владельца 2026-11-22),
-    // а не над ней.
+    if (st.mode === "keep") {
+      return hiddenFile + `
+        <p class="photo-meta" data-photo-current>${st.photoId ? "Фото прикреплено" : "Фото прикреплено"}${st.filename ? ` · ${esc(st.filename)}` : ""}</p>
+        <div class="photo-toolbar">
+          <button type="button" class="secondary" data-photo-action="replace">Заменить фото</button>
+          <button type="button" class="secondary" data-photo-action="delete">Удалить фото</button>
+        </div>
+        ${note}
+        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
+    }
     return hiddenFile + `
-      <div class="ascii-toolbar">
-        <button type="button" class="secondary full" data-ascii-action="ascii-pick">Добавить фото</button>
+      <div class="photo-toolbar">
+        <button type="button" class="secondary full" data-photo-action="pick">Добавить фото</button>
       </div>
       ${note}
-      <p class="ascii-status" data-ascii-status aria-live="polite"></p>`;
+      <p class="photo-status" data-photo-status aria-live="polite"></p>`;
   }
 
-  // Перерисовка только блока ASCII внутри открытого диалога: поля формы
-  // (title/body) не трогаем, иначе слетал бы ввод пользователя.
-  function renderAsciiBlock() {
-    const block = dialogFields.querySelector("[data-ascii-block]");
-    if (!block || !dialogContext?.ascii) return;
-    block.innerHTML = asciiBlockInnerHtml(dialogContext.ascii);
-    const pre = block.querySelector("[data-ascii-art-pre]");
-    if (pre && dialogContext.ascii.mode === "preview") {
-      pre.textContent = dialogContext.ascii.art || "";
-      pre.style.fontSize = asciiFontSizeFor(dialogContext.ascii.art) + "px";
-    }
+  function renderPhotoBlock() {
+    const block = dialogFields.querySelector("[data-photo-block]");
+    if (!block || !dialogContext?.photo) return;
+    block.innerHTML = photoBlockInnerHtml(dialogContext.photo);
   }
 
-  function asciiStatus(text, isError) {
-    const block = dialogFields.querySelector("[data-ascii-block]");
-    const el = block?.querySelector("[data-ascii-status]");
+  function photoStatus(text, isError) {
+    const block = dialogFields.querySelector("[data-photo-block]");
+    const el = block?.querySelector("[data-photo-status]");
     if (!el) return;
     el.textContent = text || "";
     el.classList.toggle("is-error", Boolean(isError));
   }
 
-  // Снимок состояния до входа в preview: нужен, чтобы «Отмена» предпросмотра
-  // и ошибка конвертации возвращали именно прежний режим и прежний art
-  // (fix-plan P0.5), а не подменённый новым файлом.
-  function asciiBackupState(ctx) {
-    if (ctx.ascii.mode !== "preview" || !ctx.ascii.backup) {
-      ctx.ascii.backup = { mode: ctx.ascii.mode, art: ctx.ascii.art };
-    }
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve({ dataBase64: comma >= 0 ? result.slice(comma + 1) : result, dataUrl: result });
+      };
+      reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+      reader.readAsDataURL(file);
+    });
   }
 
-  function asciiRestoreBackup(ctx) {
-    const b = ctx.ascii.backup;
-    if (b) {
-      ctx.ascii.mode = b.mode;
-      ctx.ascii.art = b.art;
-      ctx.ascii.backup = null;
-    } else {
-      ctx.ascii.mode = ctx.ascii.hadArt ? "keep" : "none";
-    }
-  }
-
-  async function asciiConvertSelected(ctx, file) {
-    const conv = globalThis.AsciiConverter;
-    if (!conv?.fileToAscii) {
-      asciiStatus("Конвертер недоступен в этом WebView", true);
+  async function selectPhotoFile(ctx, file) {
+    if (!ctx?.photo) return;
+    const mime = photoMimeForFile(file);
+    if (!mime || !PHOTO_MIME_BY_EXT[String(file.name || "").split(".").pop().toLowerCase()]) {
+      photoStatus("Поддерживаются JPEG, PNG, WebP, GIF и HEIC", true);
       return;
     }
-    // convId — защита от гонок (fix-plan P0.4): каждая новая конвертация
-    // инвалидирует предыдущую; результат устаревшей операции и операция
-    // из уже закрытого/заменённого диалога отбрасываются.
-    const convId = (ctx.ascii.convId || 0) + 1;
-    ctx.ascii.convId = convId;
-    ctx.ascii.busy = true;
-    asciiStatus("Обработка фото…");
-    const stale = () => dialogContext !== ctx || ctx.ascii.convId !== convId;
+    if (Number(file.size) > PHOTO_MAX_BYTES) {
+      photoStatus("Файл больше 8 МБ", true);
+      return;
+    }
+    ctx.photo.busy = true;
+    photoStatus("Читаем файл…");
     try {
-      const art = await conv.fileToAscii(file, { palette: ctx.ascii.palette || "detail", quality: ctx.ascii.quality || "high" });
-      // stale() проверяем ДО любых изменений состояния: устаревшая
-      // операция не имеет права сбрасывать busy актуальной (fix-plan P2).
-      if (stale()) return;
-      ctx.ascii.busy = false;
-      ctx.ascii.art = art;
-      ctx.ascii.mode = "preview";
-      renderAsciiBlock();
+      const { dataBase64, dataUrl } = await readFileAsBase64(file);
+      if (dialogContext !== ctx) return;
+      ctx.photo.busy = false;
+      ctx.photo.mode = "set";
+      ctx.photo.file = file;
+      ctx.photo.filename = file.name;
+      ctx.photo.mimeType = mime;
+      ctx.photo.size = file.size;
+      ctx.photo.dataBase64 = dataBase64;
+      ctx.photo.dataUrl = dataUrl;
+      renderPhotoBlock();
     } catch (error) {
-      const code = error?.code || "";
-      const msg = code === "too-large" ? "Файл слишком большой (максимум 25 МБ)"
-        : code === "decode" ? "Не удалось прочитать изображение — попробуйте JPEG, PNG или WebP"
-        : code === "empty" ? "Изображение пустое или повреждено"
-        : "Не удалось обработать фото";
-      // Сначала восстанавливаем состояние и перерисовываем блок — иначе
-      // сообщение об ошибке сотрётся заменой innerHTML (fix-plan P0.2).
-      if (!stale()) {
-        ctx.ascii.busy = false;
-        asciiRestoreBackup(ctx);
-        renderAsciiBlock();
-        // Сообщение выводим ПОСЛЕ перерисовки: status-элемент пересоздан.
-        asciiStatus(msg, true);
+      if (dialogContext !== ctx) return;
+      ctx.photo.busy = false;
+      photoStatus(error?.message || "Не удалось прочитать файл", true);
+    }
+  }
+
+  async function uploadMemoryPhoto(memoryId, ctx) {
+    const p = ctx?.photo;
+    if (!p || p.mode !== "set" || !p.dataBase64) return null;
+    return await request("/api/photos", {
+      method: "POST",
+      body: {
+        entity_type: "memory",
+        entity_id: Number(memoryId),
+        filename: p.filename,
+        mime_type: p.mimeType,
+        data_base64: p.dataBase64
       }
+    });
+  }
+
+  async function hydrateMemoryPhoto(container, photoId) {
+    if (!container || !photoId) return;
+    try {
+      const photo = await request(`/api/photos/${photoId}`);
+      const bytes = photo.data_base64 || "";
+      const src = `data:${photo.mime_type};base64,${bytes}`;
+      container.innerHTML = `
+        <img class="memory-photo-img" src="${src}" alt="${esc(photo.filename || "Фото")}">
+        <div class="memory-photo-meta">
+          <span>${esc(photo.filename || "Фото")} · ${esc(photoSizeLabel(photo.size))}</span>
+          <a class="secondary photo-download" href="${src}" download="${esc(photo.filename || "photo")}">Скачать оригинал</a>
+        </div>
+      `;
+    } catch (error) {
+      container.innerHTML = `<p class="photo-status is-error">${esc(error?.message || "Не удалось открыть фото")}</p>`;
     }
   }
 
@@ -2268,7 +2212,7 @@
             <div class="item-meta">
               <span class="memory-author">${esc(item.display_name || "Партнёр")}</span>
               <span>· ${esc(formatDay(item.day))}</span>
-              ${item.ascii_art ? `<span class="memory-attachment" role="img" aria-label="Есть изображение" title="Есть изображение">${PAPERCLIP_ICON}</span>` : ""}
+              ${item.photo_id ? `<span class="memory-attachment" role="img" aria-label="Есть фотография" title="Есть фотография">${PAPERCLIP_ICON}</span>` : ""}
             </div>
           </div>
           ${itemActions([
@@ -10048,7 +9992,7 @@
     // Тап за окном / подтверждение закрытия: каждое открытие стартует чистым —
     // правки предыдущего окна и его оверлей не должны переходить в новое.
     dialogDirty = false;
-    dialogAsciiInitialMode = config.ascii?.mode ?? null;
+    dialogPhotoInitialMode = config.photo?.mode ?? null;
     hideDialogCloseConfirm();
     hideDialogError();
     dialog.showModal();
@@ -10100,13 +10044,13 @@
   // того же диалога: второй top-layer диалог над showModal недопустим.
   // ------------------------------------------------------------------
   let dialogDirty = false;           // в окне был ввод/правка полей
-  let dialogAsciiInitialMode = null; // режим ASCII-вложения на момент открытия
+  let dialogPhotoInitialMode = null; // режим вложения-фото на момент открытия
 
   function isDialogDirty() {
     if (!dialog.open || !dialogContext) return false;
     if (dialogDirty) return true;
-    // ASCII-вложение меняется кнопками, не полями: смена режима = правка.
-    if (dialogContext.ascii && dialogContext.ascii.mode !== dialogAsciiInitialMode) return true;
+    // Фото-вложение меняется кнопками, не полями: смена режима = правка.
+    if (dialogContext.photo && dialogContext.photo.mode !== dialogPhotoInitialMode) return true;
     // Диалоги, чьё состояние живёт вне формы (черновик менеджера группы).
     return Boolean(dialogContext.isDirty?.());
   }
@@ -10161,9 +10105,9 @@
 
   function markDialogDirtyOnEdit(e) {
     if (!dialog.open) return;
-    // Ввод в ASCII-блоке не считается правкой сам по себе: файл и палитры —
-    // часть режима вложения, он и отслеживается в isDialogDirty.
-    if (e.target.closest?.(".ascii-toolbar")) return;
+    // Кнопки блока фото не считаются правкой полей: режим вложения
+    // отслеживается в isDialogDirty.
+    if (e.target.closest?.(".photo-toolbar")) return;
     dialogDirty = true;
   }
 
@@ -10464,33 +10408,26 @@
   }
 
   dialogFields.addEventListener("click", async (e) => {
-    // ASCII-блок дневника: выбор файла, превью, применение/отмена.
-    const asciiBtn = e.target.closest?.("[data-ascii-action]");
-    if (asciiBtn && dialogContext?.ascii) {
+    // Блок фото дневника: выбор файла, замена, удаление.
+    const photoBtn = e.target.closest?.("[data-photo-action]");
+    if (photoBtn && dialogContext?.photo) {
       const ctx = dialogContext;
-      const action = asciiBtn.dataset.asciiAction;
-      if (ctx.ascii.busy) return;
-      if (action === "ascii-pick" || action === "ascii-replace") {
-        // mode/art/hadArt не трогаем до фактического выбора файла: отмена
-        // picker обязана оставить прежнее вложение как есть (fix-plan P0.1).
-        const input = dialogFields.querySelector("[data-ascii-file]");
-        input?.click();
-      } else if (action === "ascii-apply") {
-        ctx.ascii.mode = "set";
-        ctx.ascii.hadArt = true;
-        renderAsciiBlock();
-      } else if (action === "ascii-repick") {
-        const input = dialogFields.querySelector("[data-ascii-file]");
-        input?.click();
-      } else if (action === "ascii-cancel-preview") {
-        asciiRestoreBackup(ctx);
-        renderAsciiBlock();
-      } else if (action === "ascii-delete") {
-        ctx.ascii.mode = "delete";
-        renderAsciiBlock();
-      } else if (action === "ascii-undo-delete") {
-        ctx.ascii.mode = "keep";
-        renderAsciiBlock();
+      const action = photoBtn.dataset.photoAction;
+      if (ctx.photo.busy) return;
+      if (action === "pick" || action === "replace") {
+        dialogFields.querySelector("[data-photo-file]")?.click();
+      } else if (action === "remove") {
+        ctx.photo.mode = ctx.photo.hadPhoto ? "keep" : "none";
+        ctx.photo.dataBase64 = "";
+        ctx.photo.dataUrl = "";
+        ctx.photo.file = null;
+        renderPhotoBlock();
+      } else if (action === "delete") {
+        ctx.photo.mode = "delete";
+        renderPhotoBlock();
+      } else if (action === "undo-delete") {
+        ctx.photo.mode = "keep";
+        renderPhotoBlock();
       }
       return;
     }
@@ -10611,36 +10548,14 @@
       operation.context.busy = false;
     }
   });
-  // Выбор файла и смена палитры внутри ASCII-блока дневника.
+  // Выбор файла для блока фото дневника.
   dialogFields.addEventListener("change", async (e) => {
-    if (!dialogContext?.ascii) return;
-    const ctx = dialogContext;
-    if (e.target.matches?.("[data-ascii-file]")) {
+    if (!dialogContext?.photo) return;
+    if (e.target.matches?.("[data-photo-file]")) {
       const file = e.target.files?.[0];
       e.target.value = "";
       if (!file) return;
-      if (ctx.ascii.busy) return; // параллельная конвертация запрещена (P0.4)
-      ctx.ascii.file = file;
-      asciiBackupState(ctx);
-      await asciiConvertSelected(ctx, file);
-      return;
-    }
-    if (e.target.matches?.("[data-ascii-palette]") || e.target.matches?.("[data-ascii-quality]")) {
-      const isQuality = e.target.matches("[data-ascii-quality]");
-      const key = isQuality ? "quality" : "palette";
-      const fallback = isQuality ? "high" : "detail";
-      if (ctx.ascii.busy) {
-        // Пока идёт конвертация, смена параметров отклоняется — иначе старый
-        // запрос вернул бы результат не под те настройки (P0.4).
-        e.target.value = ctx.ascii[key] || fallback;
-        return;
-      }
-      ctx.ascii[key] = e.target.value || fallback;
-      // Перегенерируем из сохранённого File: исходник на сервер не уходил,
-      // поэтому он ещё доступен, пока диалог открыт.
-      if (ctx.ascii.mode === "preview" && ctx.ascii.file) {
-        await asciiConvertSelected(ctx, ctx.ascii.file);
-      }
+      await selectPhotoFile(dialogContext, file);
     }
   });
   dialogForm.addEventListener("submit", async (e) => {
@@ -10649,10 +10564,9 @@
     // Диалог-«пикер» (поиск фильмов, история копилки): без кнопки сохранения,
     // Enter и прочие нативные сабмиты не должны его закрывать.
     if (dialogContext.readOnly) return;
-    // ASCII-конвертация ещё идёт: сохранять нельзя — иначе запись уйдёт без
-    // ожидаемого вложения (fix-plan P0.3).
-    if (dialogContext.ascii?.busy) {
-      asciiStatus("Дождитесь окончания обработки изображения", true);
+    // Файл ещё читается: сохранять нельзя — запись ушла бы без вложения.
+    if (dialogContext.photo?.busy) {
+      photoStatus("Дождитесь окончания чтения файла", true);
       return;
     }
     // Страховка к нативной проверке: required/type=date должны остановить
@@ -11174,17 +11088,18 @@
         });
       } else if (action === "add-memory") {
         openDialog({
-          ascii: { mode: "none", art: null, file: null, palette: "detail", quality: "high", busy: false, hadArt: false },
+          photo: { mode: "none", file: null, dataUrl: "", dataBase64: "", filename: "", mimeType: "", size: 0, busy: false, hadPhoto: false, photoId: 0 },
           title: "Запись в дневник",
           fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Тёплый вечер у реки"></label>
            <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required placeholder="Сегодня был тёплый вечер…"></textarea></label>
            <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(calendarKeyFromDate(new Date(), pairTimeZone()))}"></label>
            ${pairTimeHintHtml()}
-           <div class="ascii-block" data-ascii-block>${asciiBlockInnerHtml({ mode: "none" })}</div>`,
-          onSubmit: (fd) => {
+           <div class="photo-block" data-photo-block>${photoBlockInnerHtml({ mode: "none" })}</div>`,
+          onSubmit: async (fd) => {
             const body = { title: fd.get("title"), body: fd.get("body"), day: fd.get("day") };
-            if (dialogContext?.ascii?.mode === "set" && dialogContext.ascii.art) body.ascii_art = dialogContext.ascii.art;
-            return request("/api/memories", { method: "POST", body });
+            const created = await request("/api/memories", { method: "POST", body });
+            const upload = await uploadMemoryPhoto(created.memory_id, dialogContext);
+            return upload || created;
           }
         });
       } else if (action === "add-note") {
@@ -11858,7 +11773,7 @@
           title: "Запись дневника",
           fields: `
             ${item.title ? `<h3 class="memory-view-title">${renderRichText(item.title)}</h3>` : ""}
-            ${item.ascii_art ? `<div class="memory-ascii-wrap"><pre class="memory-ascii-art">${esc(item.ascii_art)}</pre></div>` : ""}
+            ${item.photo_id ? `<div class="memory-photo" data-memory-photo="${Number(item.photo_id)}"><p class="photo-meta">Загружаем фото…</p></div>` : ""}
             <div class="memory-view-body">${renderRichText(item.body || "")}</div>
             <div class="item-meta" style="margin-top:12px;">
               <span>${esc(item.display_name || "Партнёр")}</span>
@@ -11869,10 +11784,7 @@
           cancelLabel: "Закрыть",
           onSubmit: async () => appState
         });
-        // Полный вложенный текст уже в DOM. В Telegram WebView layout после
-        // showModal() может быть ещё не финальным (clientWidth === 0), поэтому
-        // подгоняем размер после двух кадров — двойной rAF надёжнее setTimeout(0).
-        requestAnimationFrame(() => requestAnimationFrame(() => fitMemoryAsciiArt()));
+        if (item.photo_id) hydrateMemoryPhoto(dialogFields.querySelector("[data-memory-photo]"), item.photo_id);
       } else if (action === "open-note") {
         // Чтение личной заметки: тот же полноэкранный стиль, что у записи
         // дневника — без кнопки сохранения, закрытие плавающей «×».
@@ -11997,32 +11909,36 @@
             }
           });
         } else if (type === "memories") {
-          const hasAscii = Boolean(item.ascii_art);
+          const hasPhoto = Boolean(item.photo_id);
           openDialog({
             title: "Редактировать запись",
-            ascii: {
-              mode: hasAscii ? "keep" : "none",
-              art: item.ascii_art || null,
+            photo: {
+              mode: hasPhoto ? "keep" : "none",
               file: null,
-              palette: "detail",
-              quality: "high",
+              dataUrl: "",
+              dataBase64: "",
+              filename: "",
+              mimeType: "",
+              size: 0,
               busy: false,
-              hadArt: hasAscii
+              hadPhoto: hasPhoto,
+              photoId: Number(item.photo_id) || 0
             },
             fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Без заголовка" value="${esc(item.title || "")}"></label>
              <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required>${esc(item.body || "")}</textarea></label>
              <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(item.day || "")}"></label>
              ${pairTimeHintHtml()}
-             <div class="ascii-block" data-ascii-block>${asciiBlockInnerHtml({ mode: hasAscii ? "keep" : "none", art: item.ascii_art || "" })}</div>`,
+             <div class="photo-block" data-photo-block>${photoBlockInnerHtml({ mode: hasPhoto ? "keep" : "none" })}</div>`,
             onSubmit: async (fd) => {
+              const ctx = dialogContext;
               const body = { body: fd.get("body"), title: fd.get("title"), day: fd.get("day") };
-              // ascii_art шлём только когда пользователь его менял: отсутствие
-              // поля в PATCH сохраняет прежнее вложение (совместимость со
-              // старыми клиентами), null/"" — явное удаление.
-              const mode = dialogContext?.ascii?.mode;
-              if (mode === "set" && dialogContext.ascii.art) body.ascii_art = dialogContext.ascii.art;
-              else if (mode === "delete") body.ascii_art = null;
-              const state = await request(`/api/memories/${id}`, { method: "PATCH", body });
+              let state = await request(`/api/memories/${id}`, { method: "PATCH", body });
+              if (ctx?.photo?.mode === "delete" && item.photo_id) {
+                state = await request(`/api/photos/${Number(item.photo_id)}`, { method: "DELETE" });
+              } else if (ctx?.photo?.mode === "set") {
+                const uploaded = await uploadMemoryPhoto(id, ctx);
+                if (uploaded) state = uploaded;
+              }
               // PD-MEMORIES-001: смена day меняет порядок ленты — архив
               // перезагружаем целиком, а не патчим кэш точечно.
               removeFromArchiveCache("memories", id);

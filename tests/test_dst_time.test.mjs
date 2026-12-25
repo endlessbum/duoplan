@@ -64,7 +64,7 @@ const NORMAL_CASES = [
   ["Pacific/Auckland", [2026, 8, 27, 5, 0], "2026-09-27, 05:00"],
 ];
 
-for (const [file] of [["worker.js"], [join("public", "app.js")]]) {
+for (const [file] of [["tgcloud/lib/worker.js"], [join("public", "app.js")]]) {
   const impl = loadImpl(file);
 
   for (const [tz, args, expected] of GAP_CASES) {

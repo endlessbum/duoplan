@@ -77,7 +77,7 @@ def test_render_list_items_emoji_tail_stays_within_page_limit():
 
 
 def test_render_list_items_worst_case_cannot_exceed_telegram_4096():
-    # Худший случай для Telegram: страница почти заполнена ASCII-пунктами,
+    # Худший случай для Telegram: страница почти заполнена длинными пунктами,
     # хвост — желание из 300 эмодзи (600 UTF-16 единиц). Лимит Telegram 4096;
     # раньше страница дотягивалась до ~4200 и editMessageText падал с 400.
     items = [("1. ", "A" * 3286, ""), ("2. ", "🎄" * 300, "")]
