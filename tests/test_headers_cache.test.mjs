@@ -64,7 +64,7 @@ test("глобальные защитные заголовки заданы и �
   ok(csp.includes("https://telegram.org"), "CSP должен разрешать telegram-web-app.js");
   ok(!/frame-ancestors/i.test(csp), "frame-ancestors не должен ограничивать Telegram iframe");
   ok(!rules.some((rule) => Object.keys(rule.set || {}).some((key) => key.toLowerCase() === "x-frame-options")), "X-Frame-Options запрещён для Mini App");
-  equal(headerFor("/app", "X-Content-Type-Options"), "nosniff");
+  ok(!rules.some((rule) => Object.keys(rule.set || {}).some((key) => key.toLowerCase() === "x-content-type-options")), "X-Content-Type-Options управляется платформой и не задаётся в static.headers");
   equal(headerFor("/app", "Referrer-Policy"), "no-referrer");
   ok((headerFor("/app", "Permissions-Policy") || "").includes("camera=()"));
 });
