@@ -5,9 +5,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = process.cwd();
-const worker = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8");
-const app = readFileSync(join(root, "public/app.js"), "utf8");
-const bot = readFileSync(join(root, "duoplan/handlers.py"), "utf8");
+const normalize = (text) => text.replace(/\r\n/g, "\n");
+const worker = normalize(readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8"));
+const app = normalize(readFileSync(join(root, "public/app.js"), "utf8"));
+const bot = normalize(readFileSync(join(root, "duoplan/handlers.py"), "utf8"));
 
 test("savings: редактирование полной копилки и подсказка с валидацией", () => {
   ok(/const actions = \[\s*\.\.\.\(full \? \[\] : \[itemActionButton\(\{ action: "deposit-saving"/.test(app), "у полной осталось редактирование");
