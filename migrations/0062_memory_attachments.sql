@@ -1,0 +1,8 @@
+-- General memory attachments: documents and video alongside existing photos.
+CREATE TABLE IF NOT EXISTS memory_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL,owner_id INTEGER NOT NULL,memory_id INTEGER NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,data BLOB NOT NULL,operation_id TEXT,created_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_attachments_operation ON memory_attachments(pair_id,operation_id) WHERE operation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_memory_attachments_memory ON memory_attachments(memory_id,id);
+CREATE TABLE IF NOT EXISTS memory_attachment_chunks (attachment_id INTEGER NOT NULL,chunk_index INTEGER NOT NULL,size INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY (attachment_id,chunk_index));
+CREATE TABLE IF NOT EXISTS memory_attachment_uploads (id TEXT PRIMARY KEY,owner_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,memory_id INTEGER NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,chunk_size INTEGER NOT NULL,total_chunks INTEGER NOT NULL,sha256 TEXT,operation_id TEXT,status TEXT NOT NULL DEFAULT 'pending',result_attachment_id INTEGER,started_at INTEGER,completed_at INTEGER,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_memory_attachment_uploads_expires ON memory_attachment_uploads(expires_at);
+CREATE TABLE IF NOT EXISTS memory_attachment_upload_chunks (upload_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,size INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY (upload_id,chunk_index));

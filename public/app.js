@@ -16,6 +16,7 @@
   const navDroplet = document.getElementById("nav-droplet");
   const navButtons = Array.from(document.querySelectorAll(".nav-item[data-tab]"));
   const pairButton = document.getElementById("pair-button");
+  const searchButton = document.getElementById("search-button");
   const avatarA = document.getElementById("avatar-a");
   const avatarB = document.getElementById("avatar-b");
   const homeScreenButton = document.getElementById("homescreen-button");
@@ -36,6 +37,10 @@
     revokePhotoUrlsWithin(dialogFields);
     const closedContext = dialogContext;
     dialogContext = null;
+    for (const previewUrl of closedContext?.photo?.previewUrls || []) {
+      try { URL.revokeObjectURL(previewUrl); } catch {}
+    }
+    if (closedContext?.photo) closedContext.photo.previewUrls = [];
     // Черновик менеджера группы принадлежит конкретному открытию диалога:
     // отмена/закрытие не должны оставлять несохранённые правки, которые
     // позже «всплывут» при постороннем действии (аудит BUG-10).
@@ -133,6 +138,9 @@
   // заметок. Данные грузятся отдельным /api/notes только после разблокировки —
   // в /api/state заметок нет.
   let diaryView = "memories"; // вид под-бара «Записи»: воспоминания/заметки
+  const vaultState = { status: "idle", vault: null, entries: [], records: [], loading: false, error: "", revealed: null, editing: null, recoveryKey: null, dek: null, idleTimer: null, bgTimer: null, saveError: "" };
+  const documentsState = { loaded: false, loading: false, error: "", records: [], revealed: null, editing: null, saveError: "", attachments: {} };
+  const searchState = { open: false, q: "", scope: "all", tags: [], kinds: [], exts: [], hasAttachments: "", from: "", to: "", sort: "date", dir: "desc", items: [], cursor: null, hasMore: false, loading: false, error: "", seq: 0, timer: null, tagsList: [], tagsLoaded: false };
   let notesState = null;
   let notesBusy = false;
   let notesUnlocked = false;  // пароль введён в текущей сессии
@@ -172,6 +180,7 @@
   let calendarMonth = null;   // { year, month } — month 1..12
   let calendarSelected = null; // "YYYY-MM-DD"
   let calendarFetching = false;
+  let calendarArchiveFailed = false;
   // Архивы и «хвосты» активных наборов приходят с сервера страницами и живут
   // здесь — минутный refresh их не сбрасывает. У активных наборов (tasks,
   // dates, wishes) страницы начинаются после STATE_ACTIVE_LIMIT=200 из /api/state,
@@ -1051,17 +1060,33 @@
     host.appendChild(toastEl);
   }
 
-  function showToast(message, { sticky = false } = {}) {
-    if (!toastEl) return;
+  let toastStickyActive = false;
+  let toastPending = null;
+
+  function showToast(message, { sticky = false, tone = "info" } = {}) {
+    if (!toastEl || !message) return;
+    // Важный sticky-тост (истёкшая сессия, лимит запросов) не перетирается
+    // обычным сообщением: оно подождёт своей очереди.
+    if (toastStickyActive && !sticky && message !== toastEl.textContent) {
+      toastPending = { message, tone };
+      return;
+    }
     syncToastLayer();
+    toastEl.setAttribute("role", tone === "error" ? "alert" : "status");
     toastEl.textContent = message;
     toastEl.hidden = false;
+    toastStickyActive = Boolean(sticky);
     clearTimeout(toastTimer);
     if (!sticky) {
       // Длинные сообщения (URL-фолбэки копирования, счётчики экспорта)
       // не должны исчезать до прочтения — время растёт с длиной текста.
       toastTimer = setTimeout(() => {
         toastEl.hidden = true;
+        if (toastPending) {
+          const next = toastPending;
+          toastPending = null;
+          showToast(next.message, { tone: next.tone });
+        }
       }, Math.min(1500 + message.length * 20, 6000));
     }
   }
@@ -1070,24 +1095,95 @@
   // что делать дальше. Подсказки добавляются к сообщению только для известных
   // кодов (аудит 2026-11-23, п. 5.1): остальные ошибки показываются как есть.
   const API_ERROR_HINTS = {
-    LAST_GOAL_ITEM: "Добавьте новый пункт перед удалением.",
-    GOAL_ITEMS_LIMIT: "Разбейте цель на несколько.",
-    INVALID_SAVING_CHOICE: "Оставьте только одно поле — существующую копилку или новую.",
-    SAVING_FULL: "Увеличьте цель в редактировании копилки.",
-    TARGET_BELOW_COLLECTED: "Введите большее значение.",
-    JOIN_RATE_LIMITED: "Защита от подбора кода — повторите позже.",
-    PAIR_RESERVED: "Старый код не подойдёт.",
-    GENDER_IMMUTABLE: "Пол задаётся в гейте при первом входе."
+    LAST_GOAL_ITEM: "Сначала добавьте новый пункт — цель без пунктов оставить нельзя.",
+    GOAL_ITEMS_LIMIT: "В одной цели слишком много пунктов. Разбейте её на несколько целей.",
+    INVALID_SAVING_CHOICE: "Оставьте только одно поле: выберите существующую копилку или создайте новую.",
+    SAVING_FULL: "В этой копилке уже накоплена вся сумма. Увеличьте цель в редактировании копилки.",
+    TARGET_BELOW_COLLECTED: "Цель не может быть меньше уже накопленной суммы. Введите большее значение.",
+    JOIN_RATE_LIMITED: "Слишком много попыток ввести код. Подождите немного и попробуйте снова.",
+    PAIR_RESERVED: "Этот старый код уже не действует. Попросите партнёра создать новый код приглашения.",
+    GENDER_IMMUTABLE: "Пол выбирается один раз при первом входе и потом не меняется.",
+    NO_PAIR: "Сначала создайте общее пространство или присоединитесь к партнёру по коду.",
+    PARTNER_ABSENT: "Партнёр вышел из пространства. Изменения станут доступны после его возвращения.",
+    UNAUTHORIZED: "Сессия Telegram истекла. Закройте Mini App и откройте его заново.",
+    FORBIDDEN: "У вас нет доступа к этому действию. Если это ошибка, попробуйте открыть Mini App заново.",
+    NOT_FOUND: "Запись уже удалена или недоступна. Обновите экран и попробуйте снова.",
+    INVALID_TITLE: "Введите название записи.",
+    INVALID_NAME: "Введите название.",
+    INVALID_DATE: "Проверьте дату: она указана неверно.",
+    INVALID_TIME: "Проверьте время. Укажите его в формате ЧЧ:ММ.",
+    INVALID_ID: "Не удалось определить запись. Закройте окно и откройте его заново.",
+    INVALID_ARCHIVE_TYPE: "Этот раздел архива сейчас недоступен.",
+    EMPTY_SETTINGS: "Вы ничего не изменили — сохранять нечего.",
+    INVALID_SETTING: "Проверьте выбранное значение настройки.",
+    TRIGGER_MAINTENANCE: "Приложение обновляется. Подождите минуту и повторите действие.",
+    PRIVATE_BOT: "Это приватное приложение. Откройте приглашение от владельца.",
+    PRIVATE_BOT_MISCONFIGURED: "Приложение временно недоступно из-за настройки доступа. Сообщите владельцу.",
+    INVALID_TAGS: "Проверьте теги: каждый должен быть обычным словом или короткой фразой.",
+    TAG_TOO_LONG: "Один из тегов слишком длинный. Сократите его до 40 символов.",
+    TOO_MANY_TAGS: "Слишком много тегов. Оставьте не больше 30.",
+    INVALID_TAG_FILTER: "Один из выбранных тегов больше не существует. Обновите фильтр поиска.",
+    INVALID_EXTENSION_FILTER: "Выбран неподдерживаемый формат файла. Обновите фильтр поиска.",
+    INVALID_KIND_FILTER: "Выбран неподдерживаемый вид файла. Обновите фильтр поиска.",
+    INVALID_ATTACHMENT_FILTER: "Проверьте фильтр вложений и попробуйте снова.",
+    INVALID_SEARCH_DATE: "Проверьте дату в фильтре поиска.",
+    INVALID_SEARCH_RANGE: "Дата начала не может быть позже даты окончания.",
+    INVALID_CURSOR: "Список результатов устарел. Обновите поиск.",
+    INVALID_CONTEXT: "Экран устарел. Закройте окно и откройте его заново.",
+    CONFIRM_REQUIRED: "Нужно подтвердить действие.",
+    VAULT_EXISTS: "Хранилище уже создано. Разблокируйте его мастер-паролем.",
+    VAULT_NOT_FOUND: "Хранилище ещё не создано. Сначала задайте мастер-пароль.",
+    VAULT_INVALID_FIELD: "Не удалось сохранить данные хранилища. Обновите страницу и попробуйте снова.",
+    INVALID_VAULT_BODY: "Не удалось сохранить данные хранилища. Попробуйте ещё раз.",
+    INVALID_KDF: "Не удалось настроить шифрование. Обновите приложение и попробуйте снова.",
+    INVALID_KDF_PARAMS: "Не удалось настроить шифрование. Обновите приложение и попробуйте снова.",
+    INVALID_SALT: "Не удалось настроить шифрование. Попробуйте ещё раз.",
+    INVALID_WRAPPED_DEK: "Не удалось надёжно сохранить ключ шифрования. Попробуйте ещё раз.",
+    INVALID_IV: "Не удалось надёжно зашифровать данные. Попробуйте ещё раз.",
+    INVALID_RECOVERY: "Не удалось сохранить ключ восстановления. Попробуйте ещё раз.",
+    INVALID_FORMAT: "Приложение устарело и не понимает формат хранилища. Обновите Mini App.",
+    INVALID_CIPHERTEXT: "Не удалось сохранить запись. Проверьте размер данных и попробуйте снова.",
+    PHOTO_SCHEMA_PENDING: "Хранилище файлов обновляется. Подождите минуту и повторите загрузку.",
+    PHOTO_NOT_FOUND: "Файл уже удалён или недоступен.",
+    ATTACHMENT_NOT_FOUND: "Вложение уже удалено или недоступно.",
+    PHOTO_RANGE_INVALID: "Не удалось загрузить часть файла. Попробуйте скачать файл ещё раз.",
+    PHOTO_STORAGE_CORRUPTED: "Файл повреждён и не может быть прочитан. Загрузите его заново.",
+    INVALID_PHOTO: "Этот файл не подходит как фото. Выберите изображение JPG, PNG, WebP, GIF или HEIC.",
+    INVALID_ATTACHMENT: "Этот файл не поддерживается. Проверьте формат и попробуйте снова.",
+    BODY_TOO_LARGE: "Данные получились слишком большими. Уменьшите объём и попробуйте снова.",
+    RATE_LIMITED: "Слишком много действий подряд. Подождите минуту и повторите.",
+    INTERNAL_ERROR: "Сервер временно не смог выполнить действие. Попробуйте ещё раз через минуту."
   };
 
+  function friendlyServerText(message) {
+    const text = String(message || "").trim();
+    if (!text) return "";
+    if (/^Не удалось выполнить запрос\.?/i.test(text)) return "";
+    if (/^(Failed to fetch|NetworkError|Load failed|TypeError)/i.test(text)) return "";
+    if (/SQLITE|no such table|syntax error|Cannot read|undefined is not|is not a function|Internal Server Error/i.test(text)) return "";
+    return text;
+  }
+
   function apiErrorMessage(error) {
-    const known = error?.status !== undefined || error?.code;
-    const hint = API_ERROR_HINTS[error?.code];
-    const base = known && error.message ? error.message : "";
-    const fallback = "Что-то пошло не так, попробуйте ещё раз";
-    // Код без текста сервера — показываем хотя бы подсказку, но никогда не
-    // возвращаем undefined: тост и #dialog-error обязаны иметь содержимое.
-    if (!base) return hint || fallback;
+    const status = Number(error?.status || 0);
+    const code = error?.code || "";
+    const hint = API_ERROR_HINTS[code];
+    const requestId = error?.requestId || (String(error?.message || "").match(/Код запроса:\s*([a-z0-9-]+)/i)?.[1] || "");
+    const technical = !status && !code;
+    if (technical || /Failed to fetch|NetworkError|Load failed/i.test(String(error?.message || ""))) {
+      return "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.";
+    }
+    if (status === 401) return "Сессия истекла. Закройте Mini App и откройте его заново.";
+    if (status === 429) return "Слишком много запросов подряд. Подождите минуту и попробуйте снова.";
+    if (status === 413) return "Данные слишком большие для отправки. Уменьшите файл и попробуйте снова.";
+    if (status >= 500) {
+      return "Сервер временно не смог выполнить действие. Попробуйте ещё раз через минуту." + (requestId ? ` Если не поможет, код для поддержки: ${requestId}` : "");
+    }
+    const base = friendlyServerText(error?.message);
+    if (code === "INTERNAL_ERROR" && !base) {
+      return hint + (requestId ? ` Код для поддержки: ${requestId}` : "");
+    }
+    if (!base) return hint || "Не удалось выполнить действие. Попробуйте ещё раз.";
     if (!hint || base.includes(hint)) return base;
     return `${base} ${hint}`;
   }
@@ -1098,12 +1194,34 @@
   function handleRequestError(error) {
     if (error?.status === 401) {
       sessionExpired = true;
-      showToast(error.message, { sticky: true });
+      showToast(apiErrorMessage(error), { sticky: true, tone: "error" });
+      return;
+    }
+    if (error?.status === 429 || error?.code === "RATE_LIMITED") {
+      // Тост о лимите уже показан с backoff-ом в request().
+      noteRateLimited();
       return;
     }
     // HTTP-ошибки несут готовый русский текст; остальное (TypeError и т.п.)
     // наружу не показываем — сырой машинный текст только пугает.
-    showToast(apiErrorMessage(error));
+    showToast(apiErrorMessage(error), { tone: "error" });
+  }
+
+  // 429: не спамим повторами и не показываем общий текст «Не удалось».
+  // Один sticky-тост с обратным отсчётом, затем мягкое «Можно продолжать».
+  const RATE_LIMIT_BACKOFF_MS = 45000;
+  let rateLimitedUntil = 0;
+  function noteRateLimited() {
+    const until = Date.now() + RATE_LIMIT_BACKOFF_MS;
+    if (rateLimitedUntil && until - rateLimitedUntil < 5000) return;
+    rateLimitedUntil = until;
+    showToast("Слишком много запросов. Подождите немного — лимит скоро сбросится.", { sticky: true });
+    const waitMs = Math.max(1000, until - Date.now());
+    setTimeout(() => {
+      if (rateLimitedUntil !== until) return;
+      rateLimitedUntil = 0;
+      showToast("Можно продолжать");
+    }, waitMs);
   }
 
   // Ошибка сабмита показывается в форме (#dialog-error), чтобы текст был
@@ -1113,9 +1231,7 @@
     if (!dialogError) return;
     if (error?.status === 401) {
       sessionExpired = true;
-      // Липкий тост останется после закрытия диалога — сессия не восстановится
-      // сама, и пользователь должен это видеть.
-      showToast(error.message, { sticky: true });
+      showToast(apiErrorMessage(error), { sticky: true });
     }
     dialogError.textContent = apiErrorMessage(error);
     dialogError.hidden = false;
@@ -1219,7 +1335,12 @@
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Moscow";
     const serverless = tg?.Serverless;
     if (path.startsWith("/api/") && serverless && typeof serverless.call === "function") {
-      return serverlessRequest(serverless, path, options, timezone);
+      try {
+        return await serverlessRequest(serverless, path, options, timezone);
+      } catch (error) {
+        if (error?.status === 429 || error?.code === "RATE_LIMITED") noteRateLimited();
+        throw error;
+      }
     }
     const headers = {
       "x-telegram-init-data": tg?.initData || "",
@@ -1265,6 +1386,7 @@
         error.status = response.status;
         error.code = payload.code;
         error.requestId = payload.requestId;
+        if (response.status === 429 || payload.code === "RATE_LIMITED") noteRateLimited();
         throw error;
       }
       return payload;
@@ -1345,6 +1467,7 @@
 
     if (!pair || !appState?.user?.gender) {
       pairButton.hidden = true;
+      if (searchButton) searchButton.hidden = true;
       bottomNav.hidden = true;
       return;
     }
@@ -1353,6 +1476,7 @@
     // и акцентами — к этому моменту они прогреты на экране загрузки.
     paintPairAvatars();
     pairButton.hidden = false;
+    if (searchButton) searchButton.hidden = !(currentTab === "memories" && memoriesView === "memories" && diaryView === "memories");
     // Панель могла быть скрыта в момент инициализации (нет пары) — размеры
     // появились только сейчас, поэтому пересчитываем геометрию капли.
     // Только на переходе «скрыта → показана»: иначе refresh() на каждом
@@ -2004,6 +2128,7 @@
         <div class="item-row">
           <div class="item-main">
             <h3 class="item-title">${renderRichText(item.title)}</h3>
+            ${typeof tagChipsHtml === "function" ? tagChipsHtml(item.tags || []) : ""}
             <div class="item-meta">
               <div class="item-when">
                 ${item.is_private
@@ -2089,6 +2214,7 @@
         <div class="item-row">
           <div class="item-main">
             <h3 class="item-title">${renderRichText(item.title)}</h3>
+            ${typeof tagChipsHtml === "function" ? tagChipsHtml(item.tags || []) : ""}
             <div class="item-meta">
               <div class="item-when-line">
                 ${item.is_private ? `<span class="day-chip is-private">Личное</span>` : ""}
@@ -2107,11 +2233,9 @@
   }
 
   // Оригинальные фотографии дневника: файл уходит на сервер без
-  // перекодирования и хранится там BLOB-ом; клиент лишь читает байты в base64
-  // для передачи через JSON-мост Mini App. Состояние диалога — dialogContext.photo:
-  // mode "none"|"keep"|"set"|"delete", file, dataUrl, dataBase64, filename,
-  // mimeType, size, hadPhoto.
-  const PHOTO_MAX_BYTES = 16 * 1024 * 1024;
+  // перекодирования и хранится там BLOB-ом; клиент читает байты частями в
+  // base64 для передачи через JSON-мост Mini App. Состояние диалога —
+  // dialogContext.photo: файлы, превью-URL и очередь загрузки.
   const PHOTO_DIRECT_BASE64_LIMIT = 1500000;
   const PHOTO_DIRECT_BASE64_SAFE_LIMIT = 600 * 1024;
   const PHOTO_UPLOAD_CHUNK_SIZE = 512 * 1024;
@@ -2149,22 +2273,122 @@
     return `${n} Б`;
   }
 
-  function createPhotoContext({ entityType = "memory", maxPhotos = 1, existing = [], isPrivate = false } = {}) {
+  const ATTACHMENT_MIME_BY_EXT = {
+    pdf: "application/pdf", txt: "text/plain", csv: "text/csv", rtf: "application/rtf",
+    doc: "application/msword", xls: "application/vnd.ms-excel", ppt: "application/vnd.ms-powerpoint",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    mp4: "video/mp4", webm: "video/webm",
+  };
+
+  function attachmentMimeForFile(file) {
+    const ext = String(file?.name || "").split(".").pop().toLowerCase();
+    const expected = ATTACHMENT_MIME_BY_EXT[ext];
+    if (!expected) return "";
+    return expected;
+  }
+
+  function attachmentBlockHtml() {
+    return `
+      <div class="attachment-block" data-attachment-block>
+        <input type="file" data-attachment-file="document" multiple hidden accept=".pdf,.txt,.csv,.rtf,.doc,.docx,.xls,.xlsx,.ppt,.pptx">
+        <input type="file" data-attachment-file="video" multiple hidden accept="video/mp4,video/webm,.mp4,.webm">
+        <div class="attachment-actions">
+          <button type="button" class="secondary" data-attachment-pick="document">Прикрепить документ</button>
+          <button type="button" class="secondary" data-attachment-pick="video">Прикрепить видео</button>
+        </div>
+        <div class="attachment-pending" data-attachment-pending></div>
+        <p class="photo-status" data-attachment-status aria-live="polite"></p>
+      </div>`;
+  }
+
+  function setupAttachmentForm(ctx) {
+    ctx.attachments = ctx.attachments || [];
+    const root = dialogFields.querySelector("[data-attachment-block]");
+    if (!root) return;
+    const renderPending = () => {
+      const host = root.querySelector("[data-attachment-pending]");
+      if (!host) return;
+      host.innerHTML = ctx.attachments.map((item, index) => `<div class="memory-attachment-row"><span class="memory-doc-open">${esc(item.filename)}</span><button type="button" class="secondary" data-attachment-remove="${index}">Убрать</button></div>`).join("");
+      host.querySelectorAll("[data-attachment-remove]").forEach((button) => {
+        button.addEventListener("click", () => {
+          ctx.attachments.splice(Number(button.dataset.attachmentRemove), 1);
+          renderPending();
+        });
+      });
+    };
+    root.querySelectorAll("[data-attachment-pick]").forEach((button) => {
+      button.addEventListener("click", () => root.querySelector(`[data-attachment-file="${button.dataset.attachmentPick}"]`)?.click());
+    });
+    root.querySelectorAll("[data-attachment-file]").forEach((input) => {
+      input.addEventListener("change", () => {
+        const kind = input.dataset.attachmentFile;
+        for (const file of Array.from(input.files || [])) {
+          const mimeType = attachmentMimeForFile(file);
+          if (!mimeType) {
+            showDialogError(new Error(`Формат файла «${file.name}» нельзя прикрепить`));
+            continue;
+          }
+          ctx.attachments.push({ kind, file, filename: file.name, mimeType, size: file.size });
+        }
+        input.value = "";
+        renderPending();
+      });
+    });
+  }
+
+  async function uploadPendingAttachments(memoryId, ctx) {
+    const status = dialogFields.querySelector("[data-attachment-status]");
+    for (const item of [...(ctx.attachments || [])]) {
+      const init = await request("/api/attachments/upload/init", {
+        method: "POST",
+        body: { memory_id: Number(memoryId), kind: item.kind, filename: item.filename, mime_type: item.mimeType, size: Number(item.size), operation_id: photoOperationId() }
+      });
+      const chunkSize = Math.max(1024, Number(init.chunk_size) || PHOTO_UPLOAD_CHUNK_SIZE);
+      const bytesPerChunk = Math.floor(chunkSize / 4) * 3;
+      const totalChunks = Number(init.total_chunks) || Math.max(1, Math.ceil(Number(item.size) / bytesPerChunk));
+      let done = 0;
+      for (let batchStart = 0; batchStart < totalChunks; batchStart += 8) {
+        const jobs = await Promise.all(Array.from({ length: Math.min(8, totalChunks - batchStart) }, async (_, offsetIndex) => {
+          const index = batchStart + offsetIndex;
+          const start = index * bytesPerChunk;
+          const end = Math.min(Number(item.size), start + bytesPerChunk);
+          const { dataBase64 } = await readFileAsBase64(item.file.slice(start, end));
+          return { index, dataBase64 };
+        }));
+        await Promise.all(jobs.map((job) => request("/api/attachments/upload/chunk", {
+          method: "POST",
+          body: { upload_id: init.upload_id, index: job.index, data_base64: job.dataBase64 }
+        })));
+        done += jobs.length;
+        if (status) status.textContent = `Загрузка вложения… ${Math.round((done / totalChunks) * 100)}%`;
+      }
+      await request("/api/attachments/upload/finish", { method: "POST", body: { upload_id: init.upload_id } });
+      ctx.attachments = ctx.attachments.filter((candidate) => candidate !== item);
+    }
+    if (status) status.textContent = "";
+  }
+
+  function createPhotoContext({ entityType = "memory", existing = [], isPrivate = false } = {}) {
     const ids = (existing || []).map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
     return {
       entityType,
       isPrivate: Boolean(isPrivate),
-      maxPhotos,
       existing: ids.map((photoId) => ({ photoId })),
       removedIds: [],
       items: [],
+      previewUrls: [],
       busy: false,
       uploadFailed: false,
       uploadError: "",
       uploadStage: "",
       createdEntityId: 0,
       hadPhoto: ids.length > 0,
-      photoId: ids[0] || 0
+      photoId: ids[0] || 0,
+      uploading: false,
+      cancelRequested: false,
+      activeUploadId: ""
     };
   }
 
@@ -2188,13 +2412,13 @@
 
   function photoBlockInnerHtml(state) {
     const st = state || {};
-    const maxPhotos = Math.max(1, Number(st.maxPhotos) || 1);
     const existing = st.existing || [];
     const removed = new Set((st.removedIds || []).map(Number));
     const items = st.items || [];
     const activeExisting = existing.filter((photo) => !removed.has(Number(photo.photoId)));
     const total = activeExisting.length + items.length;
-    const hiddenFile = `<input type="file"${maxPhotos > 1 ? " multiple" : ""} accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" data-photo-file hidden>`;
+    const multiple = st.entityType !== "wish";
+    const hiddenFile = `<input type="file"${multiple ? " multiple" : ""} accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" data-photo-file hidden>`;
     const note = `<p class="photo-note" data-photo-note>${esc(photoNoteText(st))}</p>`;
     const existingHtml = existing.map((photo, index) => {
       const id = Number(photo.photoId);
@@ -2212,14 +2436,13 @@
     }).join("");
     const itemsHtml = items.map((item, index) => `
       <div class="photo-preview-item" data-photo-item="${index}">
-        <div class="photo-preview" data-photo-preview><img src="${esc(item.dataUrl || "")}" alt="Выбранное фото"></div>
+        <div class="photo-preview" data-photo-preview><img src="${esc(item.previewUrl || "")}" alt="Выбранное фото"></div>
         <p class="photo-meta">${esc(item.filename || "Фото")} · ${esc(photoSizeLabel(item.size))}</p>
         <button type="button" class="secondary" data-photo-action="remove-new" data-photo-index="${index}">Убрать</button>
       </div>`).join("");
-    const addButton = total < maxPhotos
-      ? `<div class="photo-toolbar"><button type="button" class="secondary full" data-photo-action="pick">${maxPhotos > 1 ? `Добавить фото (${total}/${maxPhotos})` : "Добавить фото"}</button></div>`
-      : `<p class="photo-meta">Можно приложить не больше ${maxPhotos} фото</p>`;
+    const addButton = `<div class="photo-toolbar"><button type="button" class="secondary full" data-photo-action="pick">${multiple ? "Добавить фото" : (total ? "Заменить фото" : "Добавить фото")}</button></div>`;
     return hiddenFile + existingHtml + itemsHtml + addButton + `
+      ${st.uploading ? `<button type="button" class="secondary full photo-cancel" data-photo-action="cancel-upload">Отменить загрузку</button>` : ""}
       ${st.uploadFailed ? `<button type="button" class="secondary full photo-retry" data-photo-action="retry-upload">Повторить загрузку фото</button>` : ""}
       ${note}
       <p class="photo-status" data-photo-status aria-live="polite"></p>`;
@@ -2294,44 +2517,45 @@
     return error;
   }
 
+  function releasePhotoPreview(item) {
+    if (!item?.previewUrl) return;
+    try { URL.revokeObjectURL(item.previewUrl); } catch {}
+    item.previewUrl = "";
+  }
+
   async function selectPhotoFiles(ctx, files) {
     if (!ctx?.photo) return;
     const list = Array.from(files || []);
     if (!list.length) return;
     hideDialogError();
     const p = ctx.photo;
-    const maxPhotos = Math.max(1, Number(p.maxPhotos) || 1);
-    const removedSet = new Set((p.removedIds || []).map(Number));
-    const activeExisting = (p.existing || []).filter((photo) => !removedSet.has(Number(photo.photoId)));
-    const remaining = Math.max(0, maxPhotos - activeExisting.length - p.items.length);
-    if (!remaining) {
-      showDialogError(new Error(`К этому воспоминанию можно приложить не больше ${maxPhotos} фото`));
-      return;
-    }
-    const chosen = list.slice(0, remaining);
+    const multiple = p.entityType !== "wish";
     p.busy = true;
     photoStatus("Читаем файлы…");
     try {
-      const validated = chosen.map((file) => {
+      const validated = list.map((file) => {
         const mime = photoMimeForFile(file);
         if (!mime) {
           throw new Error("Формат файла не совпадает с расширением или не поддерживается");
         }
-        if (Number(file.size) > PHOTO_MAX_BYTES) throw new Error("Файл больше 16 МБ");
+        if (!Number(file.size)) throw new Error("Файл пустой");
         return { file, mime };
       });
+      if (!multiple) {
+        for (const old of p.items) releasePhotoPreview(old);
+        p.items = [];
+      }
       for (const { file, mime } of validated) {
-        const { dataBase64, dataUrl } = await readFileAsBase64(file);
-        if (dialogContext !== ctx) return;
-        const base64Problem = validPhotoBase64(dataBase64, Math.ceil(Number(file.size) / 3) * 4);
-        if (base64Problem) throw photoBase64Error(base64Problem);
+        const previewUrl = (() => {
+          try { return URL.createObjectURL(file); } catch { return ""; }
+        })();
+        if (previewUrl) p.previewUrls.push(previewUrl);
         p.items.push({
           file,
           filename: file.name,
           mimeType: mime,
           size: file.size,
-          dataBase64,
-          dataUrl,
+          previewUrl,
           operationId: photoOperationId(),
           uploadId: "",
           totalChunks: 0,
@@ -2345,25 +2569,11 @@
       p.uploadError = "";
       p.uploadStage = "";
       renderPhotoBlock();
-      if (list.length > remaining) {
-        showDialogError(new Error(`Можно приложить не больше ${maxPhotos} фото — выбраны первые ${remaining}`));
-      }
     } catch (error) {
       if (dialogContext !== ctx) return;
       p.busy = false;
       renderPhotoBlock();
       showDialogError(error);
-    }
-  }
-
-  async function photoFileSha256(file) {
-    try {
-      if (!file?.arrayBuffer || !crypto?.subtle?.digest) return null;
-      const buffer = await file.arrayBuffer();
-      const digest = await crypto.subtle.digest("SHA-256", buffer);
-      return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-    } catch {
-      return null;
     }
   }
 
@@ -2382,19 +2592,33 @@
       mime_type: item.mimeType,
       operation_id: item.operationId || ""
     };
+    const size = Number(item.size) || Number(item.file?.size) || 0;
     const report = (percent) => {
       const value = Math.max(0, Math.min(100, Math.round(percent)));
-      setPhotoUploadStage(ctx, `Загрузка фотографии… ${value}%`);
+      const doneBytes = size ? Math.min(size, Math.round((size * value) / 100)) : 0;
+      const bytes = size ? ` · ${photoSizeLabel(doneBytes)} / ${photoSizeLabel(size)}` : "";
+      setPhotoUploadStage(ctx, `Загрузка фотографии… ${value}%${bytes}`);
+    };
+    const base64Length = Math.ceil(size / 3) * 4;
+    const cancelled = () => {
+      const error = new Error("Загрузка фотографии отменена");
+      error.code = "PHOTO_UPLOAD_CANCELLED";
+      return error;
+    };
+    const checkCancelled = () => {
+      if (p.cancelRequested) throw cancelled();
     };
     try {
-      const wholeProblem = validPhotoBase64(item.dataBase64, Math.ceil(Number(item.size) / 3) * 4);
-      if (wholeProblem) throw photoBase64Error(wholeProblem);
-      if (item.dataBase64.length <= PHOTO_DIRECT_BASE64_LIMIT) {
+      checkCancelled();
+      if (base64Length <= PHOTO_DIRECT_BASE64_LIMIT) {
         report(0);
         try {
+          const { dataBase64 } = await readFileAsBase64(item.file);
+          const wholeProblem = validPhotoBase64(dataBase64, base64Length);
+          if (wholeProblem) throw photoBase64Error(wholeProblem);
           const uploaded = await request("/api/photos", {
             method: "POST",
-            body: { ...baseBody, data_base64: item.dataBase64 }
+            body: { ...baseBody, data_base64: dataBase64 }
           });
           if (p.photoId) dropCachedPhoto(Number(p.photoId));
           report(100);
@@ -2404,7 +2628,7 @@
           // endpoint runs. Fall back to chunked upload only in that case, so
           // an ambiguous timeout cannot create a duplicate photo.
           const payloadRejected = error?.status === 413 || error?.platformRejected;
-          if (!payloadRejected || item.dataBase64.length <= PHOTO_DIRECT_BASE64_SAFE_LIMIT) throw error;
+          if (!payloadRejected || base64Length <= PHOTO_DIRECT_BASE64_SAFE_LIMIT) throw error;
         }
       }
       let uploadId = item.uploadId || "";
@@ -2412,45 +2636,49 @@
       let chunkSize = Number(item.chunkSize || PHOTO_UPLOAD_CHUNK_SIZE);
       if (!uploadId) {
         report(0);
-        const sha256 = item.sha256 || await photoFileSha256(item.file);
-        item.sha256 = sha256 || "";
         const init = await request("/api/photos/upload/init", {
           method: "POST",
-          body: { ...baseBody, size: Number(item.size), ...(sha256 ? { sha256 } : {}) }
+          body: { ...baseBody, size }
         });
         uploadId = init?.upload_id;
         if (!uploadId) throw new Error("Не удалось начать загрузку фотографии");
         item.uploadId = uploadId;
+        p.activeUploadId = uploadId;
         chunkSize = Math.max(1024, Math.min(PHOTO_UPLOAD_CHUNK_SIZE, Number(init.chunk_size) || PHOTO_UPLOAD_CHUNK_SIZE));
-        totalChunks = Number(init.total_chunks) || Math.ceil(item.dataBase64.length / chunkSize);
+        totalChunks = Number(init.total_chunks) || Math.ceil(base64Length / chunkSize);
         item.chunkSize = chunkSize;
         item.totalChunks = totalChunks;
       } else {
         chunkSize = Number(item.chunkSize || chunkSize);
-        totalChunks = Number(item.totalChunks || Math.ceil(item.dataBase64.length / chunkSize));
+        totalChunks = Number(item.totalChunks || Math.ceil(base64Length / chunkSize));
       }
       const uploadParallel = 8;
-      const totalChunksToSend = Math.ceil(item.dataBase64.length / chunkSize);
+      const bytesPerChunk = Math.floor(chunkSize / 4) * 3;
+      const totalChunksToSend = totalChunks || Math.ceil(size / bytesPerChunk);
       let completedChunks = 0;
       for (let batchStart = 0; batchStart < totalChunksToSend; batchStart += uploadParallel) {
+        checkCancelled();
         const last = Math.min(batchStart + uploadParallel, totalChunksToSend) - 1;
-        const jobs = [];
-        for (let index = batchStart; index <= last; index += 1) {
-          const offset = index * chunkSize;
-          const chunkData = item.dataBase64.slice(offset, offset + chunkSize);
-          const expectedLength = Math.min(chunkSize, item.dataBase64.length - offset);
+        const jobs = await Promise.all(Array.from({ length: last - batchStart + 1 }, async (_, offsetIndex) => {
+          const index = batchStart + offsetIndex;
+          const start = index * bytesPerChunk;
+          const end = Math.min(size, start + bytesPerChunk);
+          const { dataBase64: chunkData } = await readFileAsBase64(item.file.slice(start, end));
+          const expectedLength = Math.ceil((end - start) / 3) * 4;
           const chunkProblem = validPhotoBase64(chunkData, expectedLength);
           if (chunkProblem) {
             const error = photoBase64Error(`часть ${index + 1}/${totalChunks}: ${chunkProblem}`);
             error.uploadStage = `Загрузка фотографии… ${Math.round((completedChunks / Math.max(1, totalChunks)) * 100)}%`;
             throw error;
           }
-          jobs.push({ index, chunkData });
-        }
+          return { index, chunkData };
+        }));
+        checkCancelled();
         await Promise.all(jobs.map((job) => request("/api/photos/upload/chunk", {
           method: "POST",
           body: { upload_id: uploadId, index: job.index, data_base64: job.chunkData }
         })));
+        checkCancelled();
         completedChunks += jobs.length;
         report((completedChunks / Math.max(1, totalChunks)) * 100);
       }
@@ -2463,9 +2691,17 @@
       if (p.photoId) dropCachedPhoto(Number(p.photoId));
       item.uploadId = "";
       item.totalChunks = 0;
+      p.activeUploadId = "";
       return finished;
     } catch (error) {
       error.uploadStage = p.uploadStage || "Загрузка фотографии…";
+      // Отменённая загрузка удалена на сервере: повтор начинается с нового
+      // init, а не продолжает удалённый upload_id.
+      if (error?.code === "PHOTO_UPLOAD_CANCELLED") {
+        item.uploadId = "";
+        item.totalChunks = 0;
+        p.activeUploadId = "";
+      }
       throw error;
     }
   }
@@ -2476,8 +2712,16 @@
     const totalBytes = p.items.reduce((sum, item) => sum + (Number(item.size) || 0), 0) || 1;
     let settledBytes = 0;
     let state = null;
+    p.uploading = true;
+    p.cancelRequested = false;
+    if (dialogContext === ctx) renderPhotoBlock();
     try {
       while (p.items.length) {
+        if (p.cancelRequested) {
+          const error = new Error("Загрузка фотографии отменена");
+          error.code = "PHOTO_UPLOAD_CANCELLED";
+          throw error;
+        }
         const item = p.items[0];
         const itemBytes = Number(item.size) || 1;
         const baseDone = settledBytes;
@@ -2495,13 +2739,18 @@
     } catch (error) {
       error.uploadStage = p.uploadStage || "Загрузка фотографии…";
       throw error;
+    } finally {
+      p.uploading = false;
+      p.cancelRequested = false;
+      p.activeUploadId = "";
+      if (dialogContext === ctx) renderPhotoBlock();
     }
   }
 
   function markPhotoUploadFailed(ctx, error) {
     if (!ctx?.photo) return;
     ctx.photo.busy = false;
-    ctx.photo.uploadFailed = true;
+    ctx.photo.uploadFailed = error?.code !== "PHOTO_UPLOAD_CANCELLED";
     ctx.photo.uploadStage = "";
     ctx.photo.uploadError = apiErrorMessage(error);
     if (dialogContext === ctx) {
@@ -2614,29 +2863,21 @@
   }
 
   const memoryPhotoCache = new Map();
+  // G-1: кэш — только временная RAM-оптимизация (не квота хранилища).
+  // Запись не владеет object URL: каждый DOM-потребитель создаёт и отзывает
+  // свой URL, поэтому вытеснение из кэша не ломает видимые плитки и viewer.
   const MEMORY_PHOTO_CACHE_MAX_ENTRIES = 24;
   const MEMORY_PHOTO_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 
   function dropCachedPhoto(photoId) {
-    const key = Number(photoId);
-    const entry = memoryPhotoCache.get(key);
-    if (!entry) return;
-    memoryPhotoCache.delete(key);
-    if (entry.url) {
-      try { URL.revokeObjectURL(entry.url); } catch {}
-    }
+    memoryPhotoCache.delete(Number(photoId));
   }
 
   function cacheMemoryPhoto(photoId, meta, blob) {
     const key = Number(photoId);
-    if (memoryPhotoCache.has(key)) dropCachedPhoto(key);
-    let objectUrl = "";
-    try {
-      if (typeof URL?.createObjectURL === "function") objectUrl = URL.createObjectURL(blob);
-    } catch {}
+    dropCachedPhoto(key);
     const entry = {
       blob,
-      url: objectUrl,
       filename: meta.filename || "photo",
       mimeType: meta.mime_type || "application/octet-stream",
       size: Number(meta.size) || blob.size,
@@ -2682,6 +2923,13 @@
     if (!container) return;
     const compact = Boolean(options.compact);
     const message = "Формат не отображается в этом приложении, но оригинал сохранён.";
+    // PD-PHOTOS-007: плитка галереи не сохраняет файл — нажатие открывает
+    // полноэкранный просмотр, где сохранение доступно единственной кнопкой.
+    if (typeof options.onOpen === "function") {
+      container.innerHTML = `<button type="button" class="memory-photo-open memory-photo-fallback" aria-label="${esc(message)}"><span class="photo-format-fallback" role="note">${esc(message)}</span></button>`;
+      container.querySelector(".memory-photo-open")?.addEventListener("click", options.onOpen);
+      return;
+    }
     if (compact) {
       container.innerHTML = `<button type="button" class="wish-photo-link photo-format-fallback" aria-label="${esc(message)}"><span aria-hidden="true">?</span></button>`;
       container.querySelector(".photo-format-fallback")?.addEventListener("click", (event) => {
@@ -2691,15 +2939,7 @@
       });
       return;
     }
-    container.innerHTML = `
-      <p class="photo-status photo-format-fallback" role="note">${esc(message)}</p>
-      <div class="memory-photo-meta">
-        <button type="button" class="secondary photo-download" data-save-fallback>Сохранить в галерею</button>
-      </div>
-    `;
-    container.querySelector("[data-save-fallback]")?.addEventListener("click", () => {
-      savePhotoEntryToDevice(entry);
-    });
+    container.innerHTML = `<p class="photo-status photo-format-fallback" role="note">${esc(message)}</p>`;
   }
 
   function attachPhotoDisplayError(container, entry, options = {}) {
@@ -2716,21 +2956,14 @@
     const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob), activePhotoObjectUrls);
     const ids = Array.isArray(photoIds) && photoIds.length ? photoIds.map(Number) : [Number(photoId)];
     const index = Math.max(0, ids.indexOf(Number(photoId)));
+    const open = () => openPhotoViewer(ids, index, entry);
     container.innerHTML = `
       <button type="button" class="memory-photo-open" aria-label="Открыть фотографию">
         <img class="memory-photo-img" src="${src}" alt="${esc(entry.filename || "Фото")}">
       </button>
-      <div class="memory-photo-meta">
-        <button type="button" class="secondary photo-download" data-save-photo="${Number(photoId)}">Сохранить в галерею</button>
-      </div>
     `;
-    attachPhotoDisplayError(container, entry);
-    container.querySelector(".memory-photo-open")?.addEventListener("click", () => {
-      openPhotoViewer(ids, index, entry);
-    });
-    container.querySelector("[data-save-photo]")?.addEventListener("click", () => {
-      savePhotoEntryToDevice(entry);
-    });
+    attachPhotoDisplayError(container, entry, { onOpen: open });
+    container.querySelector(".memory-photo-open")?.addEventListener("click", open);
   }
 
   function renderWishPhoto(container, photoId, entry) {
@@ -2896,6 +3129,11 @@
       if (!isCurrent()) return;
       if (options.compact) {
         container.innerHTML = `<span class="wish-photo-retry" role="button" data-photo-download-retry="${Number(photoId)}">Повторить</span>`;
+      } else if (options.gallery) {
+        container.innerHTML = `
+          <p class="photo-status is-error">${esc(apiErrorMessage(error))}</p>
+          <button type="button" class="secondary photo-retry" data-photo-download-retry="${Number(photoId)}">Повторить</button>
+        `;
       } else {
         container.innerHTML = `
           <p class="photo-status is-error">${esc(apiErrorMessage(error))}</p>
@@ -3086,13 +3324,104 @@
     syncTopControls();
   }
 
+  function attachmentDisplayKind(item) {
+    if (item?.source === "photo" || item?.kind === "photo") return "photo";
+    return item?.kind === "video" ? "video" : "document";
+  }
+
+  function attachmentFileRowHtml(item) {
+    const kind = attachmentDisplayKind(item);
+    const name = esc(item.filename || "Файл");
+    const prefix = kind === "video" ? "▶ " : "";
+    return `<div class="memory-attachment-row" data-attachment-row="${Number(item.id)}">
+      <button type="button" class="memory-doc-open" data-attachment-open="${Number(item.id)}" title="${name}">${prefix}${name}</button>
+      <button type="button" class="secondary memory-doc-download" data-attachment-download="${Number(item.id)}" aria-label="Скачать ${name}">Скачать</button>
+    </div>`;
+  }
+
+  function memoryGalleryHtml(items, total) {
+    const photos = items.filter((entry) => attachmentDisplayKind(entry) === "photo");
+    const files = items.filter((entry) => attachmentDisplayKind(entry) !== "photo");
+    if (!items.length) return "";
+    return `
+      <section class="memory-photo-gallery" aria-label="Вложения">
+        <p class="memory-photo-count">Вложения · ${Number(total) || items.length}</p>
+        ${photos.length ? `<div class="memory-photo-grid">
+          ${photos.map((entry, index) => `<div class="memory-photo" data-memory-photo="${Number(entry.id)}" data-photo-index="${index}"><p class="photo-meta" data-photo-progress>0%</p></div>`).join("")}
+        </div>` : ""}
+        ${files.length ? `<div class="memory-attachment-list">${files.map(attachmentFileRowHtml).join("")}</div>` : ""}
+        <div class="memory-gallery-more" data-memory-gallery-more></div>
+      </section>`;
+  }
+
+  async function fetchAttachmentEntry(item) {
+    const prefix = item?.source === "photo" ? "photos" : "attachments";
+    const id = Number(item.id);
+    const meta = await request(`/api/${prefix}/${id}`);
+    const totalSize = Number(meta.size);
+    const chunkSize = Math.max(1024, Math.min(Number(meta.chunk_size) || PHOTO_DOWNLOAD_CHUNK_SIZE, PHOTO_DOWNLOAD_CHUNK_SIZE));
+    const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
+    let assembled;
+    for (let index = 0; index < totalChunks; index += 8) {
+      const jobs = [];
+      for (let i = index; i < Math.min(index + 8, totalChunks); i += 1) {
+        const offset = i * chunkSize;
+        const length = Math.min(chunkSize, totalSize - offset);
+        jobs.push({ offset, length });
+      }
+      const parts = await Promise.all(jobs.map((job) => request(`/api/${prefix}/${id}/chunk?offset=${job.offset}&length=${job.length}`)));
+      if (!assembled) assembled = new Uint8Array(totalSize);
+      for (let i = 0; i < parts.length; i += 1) {
+        assembled.set(decodePhotoChunkBase64(parts[i].data_base64 || ""), jobs[i].offset);
+      }
+    }
+    const blob = new Blob([assembled || new Uint8Array(0)], { type: meta.mime_type || "application/octet-stream" });
+    return { blob, filename: meta.filename || "file", mimeType: meta.mime_type || "application/octet-stream", size: totalSize };
+  }
+
+  async function downloadAttachmentEntry(item) {
+    try {
+      const entry = await fetchAttachmentEntry(item);
+      await savePhotoEntryToDevice(entry);
+    } catch (error) {
+      showToast(apiErrorMessage(error));
+    }
+  }
+
+  async function openAttachmentEntry(item) {
+    try {
+      const entry = await fetchAttachmentEntry(item);
+      const url = URL.createObjectURL(entry.blob);
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 120000);
+      if (attachmentDisplayKind(item) === "video") {
+        return { kind: "video", url, entry };
+      }
+      const win = window.open(url, "_blank", "noopener");
+      if (!win) await savePhotoEntryToDevice(entry);
+    } catch (error) {
+      showToast(apiErrorMessage(error));
+    }
+    return null;
+  }
+
+  function parseTagsText(value) {
+    return String(value || "").split(",").map((part) => part.trim()).filter(Boolean);
+  }
+  function tagsFieldHtml(tags = []) {
+    return `<label class="field"><span>Теги (через запятую)</span><input name="tags" data-fmt="none" maxlength="300" placeholder="Дом, Путешествия" value="${esc((tags || []).join(", "))}"></label>`;
+  }
+  function tagChipsHtml(tags = []) {
+    if (!Array.isArray(tags) || !tags.length) return "";
+    return `<div class="tag-chips">${tags.map((tag) => `<span class="tag-chip">#${esc(String(tag))}</span>`).join("")}</div>`;
+  }
+
   function memoryItem(item) {
     // Карточка кликабельна целиком (open-memory): в списке видно несколько
     // строк (line-clamp в CSS), полный текст — в диалоге чтения. Первое фото
     // показывается маленьким превью, а несколько вложений намекают стопкой
     // глухих слоёв — тем же приёмом, что у группы во вкладке «Кино».
     const photoIds = memoryPhotoIds(item);
-    const layerCount = Math.min(2, Math.max(0, photoIds.length - 1));
+    const layerCount = Math.min(2, Math.max(0, Math.max(Number(item?.photo_count) || 0, photoIds.length) - 1));
     const layers = Array.from({ length: layerCount }, (_, i) => `<span class="memory-photo-stack__layer" style="--layer:${layerCount - i}" aria-hidden="true"></span>`).join("");
     const photoPreview = photoIds.length ? `
           <div class="memory-photo-stack" data-layers="${layerCount}">
@@ -3108,6 +3437,7 @@
           <div class="item-main">
             ${item.title ? `<h3 class="item-title">${renderRichText(item.title)}</h3>` : ""}
             <p class="memory-body">${renderRichText(item.body)}</p>
+            ${typeof tagChipsHtml === "function" ? tagChipsHtml(item.tags) : ""}
             <div class="item-meta">
               <span class="memory-author">${esc(item.display_name || "Партнёр")}</span>
               <span>· ${esc(formatDay(item.day))}</span>
@@ -3199,7 +3529,7 @@
     const collections = {
       tasks: [...mergedArchive("tasks", appState?.tasks || []), ...mergedArchive("done_tasks", appState?.completedTasks || [])],
       dates: [...mergedArchive("dates", appState?.dates || []), ...mergedArchive("birthdays", appState?.birthdays || [])],
-      memories: mergedArchive("memories", appState?.memories || []),
+      memories: [...mergedArchive("memories", appState?.memories || []), ...(typeof searchState !== "undefined" ? (searchState.items || []) : []).filter((entry) => !mergedArchive("memories", appState?.memories || []).some((m) => Number(m.id) === Number(entry.id)))],
       wishes: [...mergedArchive("wishes", appState?.wishes || []), ...mergedArchive("done_wishes", appState?.completedWishes || []), ...mergedArchive("private_wishes", appState?.privateWishes || [])],
       quotes: mergedArchive("quotes", appState?.quotes || []),
       places: mergedArchive("places", appState?.places || []),
@@ -3226,6 +3556,9 @@
   // Копирование желания (название, уточнение, ссылка): классический значок
   // «копировать» — два перекрывающихся листа — вместо значка «поделиться»
   // из трёх кружков, который читался как шаринг, а не как копирование.
+  const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>';
+  const EYE_OFF_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.2A9.8 9.8 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-3 4"/><path d="M6.4 7.1A17.6 17.6 0 0 0 2.5 12S6 18.5 12 18.5c1.4 0 2.7-.3 3.8-.8"/></svg>';
+  const DOWNLOAD_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 20.5h15"/></svg>';
   const COPY_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.2"/><path d="M5.5 15H4.8A1.8 1.8 0 0 1 3 13.2V4.8A1.8 1.8 0 0 1 4.8 3h8.4A1.8 1.8 0 0 1 15 4.8v.7"/></svg>';
   // Частичное копирование желания: «название» и «ссылка» получают составную
   // иконку «звено цепочки + строки текста» — она отличается от классического
@@ -3756,6 +4089,7 @@
         </div>
         <div class="cal-weekdays" aria-hidden="true">${weekdays.map((day) => `<span>${day}</span>`).join("")}</div>
         <div class="cal-grid">${cellsHtml}</div>
+        ${calendarArchiveFailed ? `<p class="settings-hint" role="status">Не все события загружены. <button class="secondary" type="button" data-action="calendar-retry">Повторить</button></p>` : ""}
         <div class="cal-legend">
           <span><i class="cal-dot is-task" aria-hidden="true"></i> Планы</span>
           <span><i class="cal-dot is-date" aria-hidden="true"></i> Значимые даты</span>
@@ -3788,6 +4122,7 @@
   async function ensureCalendarArchive() {
     if (calendarFetching) return;
     calendarFetching = true;
+    calendarArchiveFailed = false;
     try {
       for (const type of ["tasks", "dates", "birthdays", "done_tasks", "done_wishes"]) {
         if (!calendarArchivePending(type)) continue;
@@ -3801,7 +4136,9 @@
         }
       }
     } catch (error) {
-      // Сеть недоступна: календарь покажет то, что уже загружено.
+      // Сеть недоступна: календарь покажет то, что уже загружено, и баннер
+      // с повтором — молчаливая неполная выдача выглядела бы как «нет событий».
+      calendarArchiveFailed = true;
     } finally {
       calendarFetching = false;
     }
@@ -7443,6 +7780,537 @@
   // ------------------------------------------------------------------
   // Дневник: записи и цитаты
   // ------------------------------------------------------------------
+
+  // ------------------------------------------------------------------
+  // Персональный менеджер паролей: WebCrypto AES-GCM + PBKDF2-SHA-256.
+  // Мастер-пароль и DEK живут только в памяти вкладки; сервер получает
+  // исключительно шифротекст и метаданные KDF.
+  // ------------------------------------------------------------------
+  const VAULT_KDF_ITERATIONS = 600000;
+  function vaultBytesToB64(bytes) {
+    let binary = "";
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    for (let i = 0; i < view.length; i += 1) binary += String.fromCharCode(view[i]);
+    return btoa(binary);
+  }
+  function vaultB64ToBytes(value) {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function vaultRandomB64(length) {
+    return vaultBytesToB64(crypto.getRandomValues(new Uint8Array(length)));
+  }
+  function vaultRecoveryKeyString() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").replace(/(.{4})/g, "$1-").replace(/-$/, "");
+  }
+  async function vaultDeriveKek(secret, saltB64) {
+    const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: vaultB64ToBytes(saltB64), iterations: VAULT_KDF_ITERATIONS, hash: "SHA-256" },
+      material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+    );
+  }
+  async function vaultEncryptBytes(key, bytes, aadText) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aadText) }, key, bytes);
+    return { iv: vaultBytesToB64(iv), ciphertext: vaultBytesToB64(new Uint8Array(cipher)) };
+  }
+  async function vaultDecryptBytes(key, ciphertextB64, ivB64, aadText) {
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: vaultB64ToBytes(ivB64), additionalData: new TextEncoder().encode(aadText) }, key, vaultB64ToBytes(ciphertextB64));
+    return new Uint8Array(plain);
+  }
+  function vaultOwnerId() {
+    return Number(appState?.user?.tg_id || appState?.user?.id || 0) || "self";
+  }
+  function vaultWrapAad() { return `duoplan-vault:wrap:${vaultOwnerId()}:v1`; }
+  function vaultRecoveryAad() { return `duoplan-vault:recovery:${vaultOwnerId()}:v1`; }
+  function vaultEntryAad(vaultId, entryId, version) { return `duoplan-vault:entry:${vaultOwnerId()}:${vaultId}:${entryId}:v${version}`; }
+  function vaultLock() {
+    clearTimeout(vaultState.idleTimer);
+    clearTimeout(vaultState.bgTimer);
+    vaultState.dek = null;
+    vaultState.records = [];
+    vaultState.entries = [];
+    vaultState.revealed = null;
+    vaultState.editing = null;
+    vaultState.saveError = "";
+    documentsState.records = [];
+    documentsState.loaded = false;
+    documentsState.revealed = null;
+    documentsState.editing = null;
+    documentsState.attachments = {};
+    vaultState.detailId = null;
+    documentsState.detailId = null;
+    if (vaultState.vault) vaultState.status = "locked";
+  }
+  function vaultTouch() {
+    if (vaultState.status !== "unlocked") return;
+    clearTimeout(vaultState.idleTimer);
+    vaultState.idleTimer = setTimeout(() => {
+      vaultLock();
+      if (currentTab === "memories" && diaryView === "passwords") refreshVaultView();
+    }, 5 * 60 * 1000);
+  }
+  function refreshVaultView() {
+    const body = document.getElementById("diary-body");
+    if (body && currentTab === "memories" && (diaryView === "passwords" || diaryView === "documents")) body.innerHTML = renderVaultBody();
+    if (dialog?.open && vaultState.detailId) {
+      const record = (vaultState.records || []).find((r) => r.id === vaultState.detailId);
+      if (record) { dialogTitle.textContent = record.site || "Без названия"; dialogFields.innerHTML = renderVaultDetailFields(record); }
+      else dialog.close();
+    }
+    if (dialog?.open && documentsState.detailId) {
+      const doc = (documentsState.records || []).find((r) => r.id === documentsState.detailId);
+      if (doc) { dialogTitle.textContent = doc.title || "Документ"; dialogFields.innerHTML = renderDocumentDetailFields(doc); }
+      else dialog.close();
+    }
+  }
+  async function vaultDecryptRecords() {
+    const vault = vaultState.vault;
+    if (!vault || !vaultState.dek) { vaultState.records = []; return; }
+    const records = [];
+    for (const entry of vaultState.entries || []) {
+      try {
+        const plain = await vaultDecryptBytes(vaultState.dek, entry.ciphertext, entry.iv, vaultEntryAad(vault.id, entry.id, entry.format_version));
+        const parsed = JSON.parse(new TextDecoder().decode(plain));
+        records.push({ id: entry.id, site: String(parsed.site || ""), url: String(parsed.url || ""), login: String(parsed.login || ""), password: String(parsed.password || ""), notes: String(parsed.notes || ""), created_at: entry.created_at, updated_at: entry.updated_at });
+      } catch {
+        records.push({ id: entry.id, site: "Не удалось расшифровать", url: "", login: "", password: "", notes: "", corrupt: true });
+      }
+    }
+    vaultState.records = records;
+  }
+  async function loadVaultState(force = false) {
+    if (vaultState.loading) return;
+    if (!force && vaultState.status === "unlocked") return;
+    vaultState.loading = true;
+    vaultState.error = "";
+    try {
+      let all = [];
+      let cursor = null;
+      let meta = null;
+      do {
+        const data = await request(`/api/vault${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+        meta = data.vault;
+        all = [...all, ...(data.entries || [])];
+        cursor = data.next_cursor || null;
+      } while (cursor);
+      vaultState.vault = meta;
+      vaultState.entries = all;
+      vaultState.status = meta ? "locked" : "setup";
+    } catch (error) {
+      vaultState.error = apiErrorMessage(error);
+      vaultState.status = vaultState.vault ? "locked" : "error";
+    } finally {
+      vaultState.loading = false;
+    }
+    if (vaultState.status === "unlocked") { await vaultDecryptRecords(); vaultTouch(); }
+  }
+  function renderVaultSetup() {
+    return `<section class="card vault-card">
+      <h2 class="vault-title">Хранилище паролей</h2>
+      <p class="muted">Это личное хранилище: партнёр не видит его записи. Пароли шифруются на этом устройстве, мастер-пароль не отправляется на сервер.</p>
+      <p class="muted">Используйте длинную парольную фразу, а не четырёхзначный PIN. При потере мастер-пароля и ключа восстановления расшифровать записи будет невозможно.</p>
+      <label class="field"><span>Мастер-пароль</span><input id="vault-master" type="password" autocomplete="new-password" data-fmt="none" minlength="10"></label>
+      <label class="field"><span>Повторите мастер-пароль</span><input id="vault-master2" type="password" autocomplete="new-password" data-fmt="none" minlength="10"></label>
+      <p class="vault-error">${esc(vaultState.error || "")}</p>
+      <button class="primary full" type="button" data-action="vault-setup">Создать хранилище</button>
+    </section>`;
+  }
+  function renderVaultRecoveryKey() {
+    return `<section class="card vault-card">
+      <h2 class="vault-title">Ключ восстановления</h2>
+      <p class="muted">Сохраните этот ключ в надёжном месте. Он показывается один раз и позволит восстановить доступ, если вы забудете мастер-пароль.</p>
+      <textarea id="vault-recovery-key" class="vault-recovery-key" readonly rows="3">${esc(vaultState.recoveryKey || "")}</textarea>
+      <button class="secondary full" type="button" data-action="vault-copy-recovery">Скопировать ключ</button>
+      <label class="search-check"><input id="vault-recovery-saved" type="checkbox"> Я сохранил ключ восстановления</label>
+      <button class="primary full" type="button" data-action="vault-recovery-done">Продолжить</button>
+    </section>`;
+  }
+  function renderVaultLocked() {
+    const recovery = Boolean(vaultState.vault?.recovery_enabled);
+    return `<section class="card vault-card">
+      <h2 class="vault-title">Хранилище паролей защищено</h2>
+      <p class="muted">Введите мастер-пароль, чтобы разблокировать записи на этом устройстве.</p>
+      <label class="field"><span>Мастер-пароль</span><input id="vault-unlock-master" type="password" autocomplete="current-password" data-fmt="none"></label>
+      <p class="vault-error">${esc(vaultState.error || "")}</p>
+      <button class="primary full" type="button" data-action="vault-unlock">Разблокировать</button>
+      ${recovery ? `<details class="vault-recovery"><summary>Восстановление через ключ</summary><label class="field"><span>Ключ восстановления</span><input id="vault-recovery-input" type="text" autocomplete="off" data-fmt="none" placeholder="xxxx-xxxx-…"></label><button class="secondary full" type="button" data-action="vault-recover">Восстановить доступ</button></details>` : ""}
+      <button class="secondary full" type="button" data-action="vault-reset">Сбросить хранилище</button>
+    </section>`;
+  }
+  function renderVaultEntryForm() {
+    const editing = vaultState.editing;
+    const record = editing && editing.id ? vaultState.records.find((r) => r.id === editing.id) || {} : {};
+    return `<section class="card vault-card">
+      <h2 class="vault-title">${editing && editing.id ? "Изменить пароль" : "Новая запись"}</h2>
+      <label class="field"><span>Название сайта или сервиса</span><input id="vault-site" type="text" data-fmt="none" value="${esc(record.site || "")}"></label>
+      <label class="field"><span>Адрес сайта</span><input id="vault-url" type="url" data-fmt="none" value="${esc(record.url || "")}"></label>
+      <label class="field"><span>Логин или email</span><input id="vault-login" type="text" data-fmt="none" value="${esc(record.login || "")}"></label>
+      <label class="field"><span>Пароль</span><input id="vault-password" type="text" data-fmt="none" value="${esc(record.password || "")}"></label>
+      <label class="field"><span>Заметки</span><textarea id="vault-notes" rows="3" data-fmt="none">${esc(record.notes || "")}</textarea></label>
+      <p class="vault-error">${esc(vaultState.saveError || "")}</p>
+      <button class="primary full" type="button" data-action="vault-save">Сохранить</button>
+      <button class="secondary full" type="button" data-action="vault-cancel-edit">Отмена</button>
+    </section>`;
+  }
+  function renderVaultDetailFields(record) {
+    const revealed = vaultState.revealed === record.id;
+    const passwordText = revealed ? esc(record.password) : "••••••••••";
+    return `<div class="vault-detail">
+      ${record.url ? `<p class="vault-muted">${esc(record.url)}</p>` : ""}
+      <div class="secret-row"><span class="secret-row-label">Логин</span><span class="secret-row-value">${esc(record.login || "—")}</span>
+        <button class="icon-btn" type="button" data-action="vault-copy" data-copy-field="login" data-id="${esc(record.id)}" aria-label="Скопировать логин">${COPY_ICON}</button></div>
+      <div class="secret-row"><span class="secret-row-label">Пароль</span><span class="secret-row-value is-password">${passwordText}</span>
+        <button class="icon-btn" type="button" data-action="vault-reveal" data-id="${esc(record.id)}" aria-label="${revealed ? "Скрыть пароль" : "Показать пароль"}">${revealed ? EYE_OFF_ICON : EYE_ICON}</button>
+        <button class="icon-btn" type="button" data-action="vault-copy" data-copy-field="password" data-id="${esc(record.id)}" aria-label="Скопировать пароль">${COPY_ICON}</button></div>
+      ${record.notes ? `<p class="vault-muted">${esc(record.notes)}</p>` : ""}
+    </div>`;
+  }
+  function renderVaultList() {
+    const cards = (vaultState.records || []).map((record) => {
+      const actions = itemActions([
+        itemActionButton({ action: "vault-edit", id: record.id, label: "Редактировать", icon: EDIT_ICON }),
+        itemActionButton({ action: "vault-delete", id: record.id, label: "Удалить", icon: DELETE_ICON })
+      ].join("\n        "));
+      return `<article class="card vault-entry" data-action="vault-open" data-id="${esc(record.id)}" role="button" tabindex="0" aria-label="Открыть пароль ${esc(record.site || "")}">
+        <div class="item-row">
+          <div class="item-main">
+            <h3 class="item-title">${esc(record.site || "Без названия")}</h3>
+            ${record.url ? `<p class="vault-muted">${esc(record.url)}</p>` : ""}
+          </div>
+          ${actions}
+        </div>
+      </article>`;
+    }).join("");
+    return `<section class="vault-head"><h2 class="vault-title">Мои пароли</h2>
+      <div class="vault-actions"><button class="primary" type="button" data-action="vault-add">Добавить</button><button class="secondary" type="button" data-action="vault-lock">Заблокировать</button></div></section>
+      ${vaultState.editing ? renderVaultEntryForm() : ""}
+      ${cards || '<section class="card"><p class="muted">Записей пока нет. Добавьте первый пароль.</p></section>'}`;
+  }
+
+  function renderVaultBody() {
+    if (vaultState.status === "idle" || (vaultState.status === "loading" && !vaultState.vault)) {
+      if (!vaultState.loading) void loadVaultState().then(() => refreshVaultView());
+      return '<section class="card"><p class="muted">Загружаем хранилище…</p></section>';
+    }
+    if (vaultState.status === "recovery-key") return renderVaultRecoveryKey();
+    if (vaultState.status === "setup") return renderVaultSetup();
+    if (vaultState.status === "locked") return renderVaultLocked();
+    if (vaultState.status === "unlocked") return diaryView === "documents" ? renderDocumentsBody() : renderVaultList();
+    return `<section class="card"><h3>Не удалось открыть хранилище</h3><p class="muted">${esc(vaultState.error || "Ошибка сети")}</p><button class="secondary full" type="button" data-action="vault-retry">Повторить</button></section>`;
+  }
+  async function vaultSetupSubmit() {
+    const master = document.getElementById("vault-master")?.value || "";
+    const master2 = document.getElementById("vault-master2")?.value || "";
+    if (master.length < 10) { vaultState.error = "Мастер-пароль должен быть не короче 10 символов"; refreshVaultView(); return; }
+    if (master !== master2) { vaultState.error = "Пароли не совпадают"; refreshVaultView(); return; }
+    try {
+      const dekRaw = crypto.getRandomValues(new Uint8Array(32));
+      const dek = await crypto.subtle.importKey("raw", dekRaw, "AES-GCM", true, ["encrypt", "decrypt"]);
+      const salt = vaultRandomB64(16);
+      const kek = await vaultDeriveKek(master, salt);
+      const wrapped = await vaultEncryptBytes(kek, dekRaw, vaultWrapAad());
+      const recoveryKey = vaultRecoveryKeyString();
+      const recoveryKek = await vaultDeriveKek(recoveryKey.replace(/-/g, ""), salt);
+      const recoveryWrapped = await vaultEncryptBytes(recoveryKek, dekRaw, vaultRecoveryAad());
+      const data = await request("/api/vault/setup", { method: "POST", body: {
+        kdf_algorithm: "PBKDF2-SHA256", kdf_parameters: { iterations: VAULT_KDF_ITERATIONS, hash: "SHA-256" }, salt,
+        wrapped_dek: wrapped.ciphertext, wrap_iv: wrapped.iv,
+        recovery_wrapped_dek: recoveryWrapped.ciphertext, recovery_iv: recoveryWrapped.iv, format_version: 1
+      } });
+      vaultState.vault = data.vault;
+      vaultState.dek = dek;
+      vaultState.entries = [];
+      vaultState.records = [];
+      vaultState.recoveryKey = recoveryKey;
+      vaultState.status = "recovery-key";
+      vaultState.error = "";
+    } catch (error) {
+      vaultState.error = apiErrorMessage(error);
+    }
+    refreshVaultView();
+  }
+  async function vaultUnlockSubmit() {
+    const master = document.getElementById("vault-unlock-master")?.value || "";
+    try {
+      const vault = vaultState.vault;
+      const kek = await vaultDeriveKek(master, vault.salt);
+      const dekRaw = await vaultDecryptBytes(kek, vault.wrapped_dek, vault.wrap_iv, vaultWrapAad());
+      vaultState.dek = await crypto.subtle.importKey("raw", dekRaw, "AES-GCM", true, ["encrypt", "decrypt"]);
+      await vaultDecryptRecords();
+      vaultState.status = "unlocked";
+      vaultState.error = "";
+      vaultTouch();
+      if (diaryView === "documents") { documentsState.loaded = false; await loadDocuments(); }
+      if (diaryView === "documents") { documentsState.loaded = false; await loadDocuments(); }
+    } catch {
+      vaultState.error = "Неверный пароль";
+    }
+    refreshVaultView();
+  }
+  async function vaultRecoverSubmit() {
+    const recoveryKey = (document.getElementById("vault-recovery-input")?.value || "").trim().replace(/-/g, "");
+    try {
+      const vault = vaultState.vault;
+      const recoveryKek = await vaultDeriveKek(recoveryKey, vault.salt);
+      const dekRaw = await vaultDecryptBytes(recoveryKek, vault.recovery_wrapped_dek, vault.recovery_iv, vaultRecoveryAad());
+      vaultState.dek = await crypto.subtle.importKey("raw", dekRaw, "AES-GCM", true, ["encrypt", "decrypt"]);
+      await vaultDecryptRecords();
+      vaultState.status = "unlocked";
+      vaultState.error = "";
+      vaultTouch();
+    } catch {
+      vaultState.error = "Не удалось восстановить доступ: проверьте ключ";
+    }
+    refreshVaultView();
+  }
+  async function vaultSaveEntry() {
+    const editing = vaultState.editing;
+    const id = editing && editing.id ? editing.id : "e_" + crypto.randomUUID();
+    const record = {
+      site: (document.getElementById("vault-site")?.value || "").trim(),
+      url: (document.getElementById("vault-url")?.value || "").trim(),
+      login: (document.getElementById("vault-login")?.value || "").trim(),
+      password: document.getElementById("vault-password")?.value || "",
+      notes: (document.getElementById("vault-notes")?.value || "").trim()
+    };
+    if (!record.site && !record.login) { vaultState.saveError = "Укажите название сайта или логин"; refreshVaultView(); return; }
+    try {
+      const formatVersion = 1;
+      const payload = await vaultEncryptBytes(vaultState.dek, new TextEncoder().encode(JSON.stringify(record)), vaultEntryAad(vaultState.vault.id, id, formatVersion));
+      const body = { ciphertext: payload.ciphertext, iv: payload.iv, format_version: formatVersion };
+      if (editing && editing.id) await request(`/api/vault/entries/${encodeURIComponent(id)}`, { method: "PATCH", body });
+      else await request("/api/vault/entries", { method: "POST", body: { ...body, id } });
+      const data = await request("/api/vault?limit=100");
+      vaultState.entries = data.entries || [];
+      await vaultDecryptRecords();
+      vaultState.editing = null;
+      vaultState.saveError = "";
+      vaultTouch();
+    } catch (error) {
+      vaultState.saveError = apiErrorMessage(error);
+    }
+    refreshVaultView();
+  }
+  async function vaultHandleAction(action, btn) {
+    if (action === "vault-open") { openVaultItem(btn.dataset.id); return; }
+    if (action === "vault-setup") return vaultSetupSubmit();
+    if (action === "vault-recovery-done") {
+      if (!document.getElementById("vault-recovery-saved")?.checked) { showToast("Подтвердите, что ключ сохранён"); return; }
+      vaultState.recoveryKey = null; vaultState.status = "unlocked"; if (diaryView === "documents") { documentsState.loaded = false; await loadDocuments(); } refreshVaultView(); vaultTouch(); return;
+    }
+    if (action === "vault-copy-recovery") { await navigator.clipboard.writeText(vaultState.recoveryKey || ""); showToast("Ключ восстановления скопирован"); return; }
+    if (action === "vault-unlock") return vaultUnlockSubmit();
+    if (action === "vault-recover") return vaultRecoverSubmit();
+    if (action === "vault-retry") { vaultState.status = "idle"; refreshVaultView(); return; }
+    if (action === "vault-lock") { vaultLock(); refreshVaultView(); return; }
+    if (action === "vault-add") { vaultState.editing = {}; vaultState.saveError = ""; refreshVaultView(); return; }
+    if (action === "vault-cancel-edit") { vaultState.editing = null; vaultState.saveError = ""; refreshVaultView(); return; }
+    if (action === "vault-save") return vaultSaveEntry();
+    if (action === "vault-edit") { vaultState.editing = { id: btn.dataset.id }; vaultState.saveError = ""; refreshVaultView(); return; }
+    if (action === "vault-delete") {
+      const id = btn.dataset.id;
+      if (!confirm("Удалить эту запись пароля?")) return;
+      try { await request(`/api/vault/entries/${encodeURIComponent(id)}`, { method: "DELETE" }); vaultState.entries = vaultState.entries.filter((e) => e.id !== id); await vaultDecryptRecords(); } catch (error) { showToast(apiErrorMessage(error)); }
+      refreshVaultView(); vaultTouch(); return;
+    }
+    if (action === "vault-reveal") { vaultState.revealed = vaultState.revealed === btn.dataset.id ? null : btn.dataset.id; refreshVaultView(); vaultTouch(); return; }
+    if (action === "vault-copy") {
+      const record = vaultState.records.find((r) => r.id === btn.dataset.id);
+      const field = btn.dataset.copyField;
+      if (!record || !["site", "login", "password"].includes(field)) return;
+      try { await navigator.clipboard.writeText(String(record[field] || "")); showToast("Скопировано. Значение может остаться в буфере обмена"); } catch { showToast("Не удалось скопировать"); }
+      vaultTouch(); return;
+    }
+    if (action === "vault-reset") {
+      if (!confirm("Сбросить хранилище? Все зашифрованные записи будут удалены без возможности восстановления.")) return;
+      if (!confirm("Точно сбросить? Старые пароли восстановить не получится.")) return;
+      try { await request("/api/vault/reset", { method: "POST", body: { confirm: true } }); vaultLock(); vaultState.vault = null; vaultState.status = "setup"; } catch (error) { showToast(apiErrorMessage(error)); }
+      refreshVaultView(); return;
+    }
+  }
+
+
+  const DOCUMENT_TYPES = {
+    passport_ru: { label: "Паспорт РФ", title: "Паспорт РФ", fields: [["series","Серия",true],["number","Номер",true],["issued_by","Кем выдан",false],["issued_at","Дата выдачи",false],["department_code","Код подразделения",true],["birth_date","Дата рождения",false],["birth_place","Место рождения",false],["registration","Прописка",false]] },
+    birth_cert: { label: "Свидетельство о рождении", title: "Свидетельство о рождении", fields: [["series","Серия",true],["number","Номер",true],["issued_by","Кем выдано",false],["issued_at","Дата выдачи",false],["child_name","Имя ребёнка",false],["birth_date","Дата рождения",false]] },
+    inn: { label: "ИНН", title: "ИНН", fields: [["inn_number","Номер ИНН",true],["full_name","ФИО",false]] },
+    snils: { label: "СНИЛС", title: "СНИЛС", fields: [["snils_number","Номер СНИЛС",true],["full_name","ФИО",false]] },
+    driver_license: { label: "Водительское удостоверение", title: "Водительское удостоверение", fields: [["series","Серия",true],["number","Номер",true],["issued_at","Дата выдачи",false],["expires_at","Действует до",false],["categories","Категории",false]] },
+    intl_passport: { label: "Загранпаспорт", title: "Загранпаспорт", fields: [["series","Серия",true],["number","Номер",true],["issued_at","Дата выдачи",false],["expires_at","Действует до",false]] },
+    medical_policy: { label: "Полис ОМС/ДМС", title: "Полис", fields: [["policy_number","Номер полиса",true],["company","Страховая компания",false],["expires_at","Действует до",false]] },
+    vehicle_sts: { label: "СТС", title: "СТС", fields: [["series","Серия",true],["number","Номер",true],["plate","Госномер",true],["vin","VIN",true]] },
+    vehicle_pts: { label: "ПТС / ЭПТС", title: "ПТС / ЭПТС", fields: [["series","Серия",true],["number","Номер",true],["vin","VIN",true]] },
+    education: { label: "Диплом / аттестат", title: "Диплом / аттестат", fields: [["series","Серия",true],["number","Номер",true],["institution","Учебное заведение",false],["issued_at","Дата выдачи",false]] },
+    military: { label: "Военный билет", title: "Военный билет", fields: [["series","Серия",true],["number","Номер",true],["issued_by","Кем выдан",false]] },
+    other: { label: "Другое", title: "Документ", fields: [["number","Номер",true],["issued_by","Кем выдан",false],["issued_at","Дата выдачи",false]] }
+  };
+  function documentAad(vaultId, entryId, version) { return `duoplan-vault:document:${vaultOwnerId()}:${vaultId}:${entryId}:v${version}`; }
+  async function loadDocuments() {
+    if (documentsState.loading || !vaultState.vault || !vaultState.dek) return;
+    documentsState.loading = true;
+    documentsState.error = "";
+    try {
+      let all = [], cursor = null;
+      do {
+        const data = await request(`/api/documents${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+        all = [...all, ...(data.items || [])];
+        cursor = data.next_cursor || null;
+      } while (cursor);
+      const records = [];
+      for (const entry of all) {
+        try {
+          const plain = await vaultDecryptBytes(vaultState.dek, entry.ciphertext, entry.iv, documentAad(vaultState.vault.id, entry.id, entry.format_version));
+          const parsed = JSON.parse(new TextDecoder().decode(plain));
+          records.push({ id: entry.id, type_key: entry.type_key, title: String(parsed.title || DOCUMENT_TYPES[entry.type_key]?.label || "Документ"), fields: Array.isArray(parsed.fields) ? parsed.fields : [], notes: String(parsed.notes || ""), created_at: entry.created_at, updated_at: entry.updated_at });
+        } catch {
+          records.push({ id: entry.id, type_key: entry.type_key, title: "Не удалось расшифровать документ", fields: [], notes: "", corrupt: true });
+        }
+      }
+      documentsState.records = records;
+      documentsState.loaded = true;
+      for (const doc of records) {
+        try { const att = await request(`/api/documents/${encodeURIComponent(doc.id)}/attachments`); documentsState.attachments[doc.id] = att.items || []; } catch { documentsState.attachments[doc.id] = []; }
+      }
+    } catch (error) {
+      documentsState.error = apiErrorMessage(error);
+    } finally {
+      documentsState.loading = false;
+    }
+  }
+  function renderDocumentForm() {
+    const editing = documentsState.editing;
+    const record = editing && editing.id ? documentsState.records.find((r) => r.id === editing.id) || {} : {};
+    const typeKey = editing?.type_key || record.type_key || "passport_ru";
+    const type = DOCUMENT_TYPES[typeKey] || DOCUMENT_TYPES.other;
+    const fieldInputs = type.fields.map(([key, label]) => {
+      const existing = (record.fields || []).find((f) => f.key === key);
+      return `<label class="field"><span>${esc(label)}</span><input id="doc-field-${esc(key)}" type="text" data-fmt="none" value="${esc(existing?.value || "")}"></label>`;
+    }).join("");
+    const typeOptions = Object.entries(DOCUMENT_TYPES).map(([key, item]) => `<option value="${key}"${key === typeKey ? " selected" : ""}>${esc(item.label)}</option>`).join("");
+    return `<section class="card vault-card">
+      <h2 class="vault-title">${editing && editing.id ? "Изменить документ" : "Новый документ"}</h2>
+      <label class="field"><span>Тип документа</span><select id="doc-type"${editing && editing.id ? " disabled" : ""}>${typeOptions}</select></label>
+      <label class="field"><span>Название карточки</span><input id="doc-title" type="text" data-fmt="none" value="${esc(record.title || type.title)}"></label>
+      ${fieldInputs}
+      <label class="field"><span>Заметки</span><textarea id="doc-notes" rows="3" data-fmt="none">${esc(record.notes || "")}</textarea></label>
+      <p class="vault-error">${esc(documentsState.saveError || "")}</p>
+      <button class="primary full" type="button" data-action="documents-save">Сохранить</button>
+      <button class="secondary full" type="button" data-action="documents-cancel">Отмена</button>
+    </section>`;
+  }
+  function renderDocumentDetailFields(doc) {
+    const type = DOCUMENT_TYPES[doc.type_key] || DOCUMENT_TYPES.other;
+    const fields = (doc.fields || []).filter((f) => f.value).map((field) => {
+      const secret = Boolean(field.secret);
+      const open = documentsState.revealed === doc.id + ":" + field.key;
+      const value = secret && !open ? "••••••••" : field.value;
+      return `<div class="secret-row"><span class="secret-row-label">${esc(field.label || field.key)}</span><span class="secret-row-value${secret ? " is-password" : ""}">${esc(value)}</span>
+        ${secret ? `<button class="icon-btn" type="button" data-action="documents-reveal" data-id="${esc(doc.id)}" data-field="${esc(field.key)}" aria-label="${open ? "Скрыть значение" : "Показать значение"}">${open ? EYE_OFF_ICON : EYE_ICON}</button>` : ""}
+        <button class="icon-btn" type="button" data-action="documents-copy" data-id="${esc(doc.id)}" data-field="${esc(field.key)}" aria-label="Скопировать ${esc(field.label || field.key)}">${COPY_ICON}</button></div>`;
+    }).join("");
+    const attachments = documentsState.attachments[doc.id] || [];
+    const files = attachments.map((file) => `<div class="secret-row"><span class="secret-row-value">${esc(file.filename)}</span><button class="icon-btn" type="button" data-action="documents-download" data-id="${esc(doc.id)}" data-att="${Number(file.id)}" aria-label="Скачать ${esc(file.filename)}">${DOWNLOAD_ICON}</button><button class="icon-btn" type="button" data-action="documents-delete-att" data-id="${esc(doc.id)}" data-att="${Number(file.id)}" aria-label="Удалить вложение ${esc(file.filename)}">${DELETE_ICON}</button></div>`).join("");
+    return `<div class="vault-detail">
+      <span class="day-chip">${esc(type.label)}</span>
+      ${fields || '<p class="vault-muted">Поля не заполнены</p>'}
+      ${doc.notes ? `<p class="vault-muted">${esc(doc.notes)}</p>` : ""}
+      ${files}
+    </div>`;
+  }
+  function renderDocumentsBody() {
+    if (!documentsState.loaded && !documentsState.loading) { void loadDocuments().then(() => refreshVaultView()); return '<section class="card"><p class="muted">Загружаем документы…</p></section>'; }
+    if (documentsState.error) return `<section class="card"><h3>Не удалось загрузить документы</h3><p class="muted">${esc(documentsState.error)}</p><button class="secondary full" type="button" data-action="documents-retry">Повторить</button></section>`;
+    if (documentsState.loading) return '<section class="card"><p class="muted">Загружаем документы…</p></section>';
+    const cards = (documentsState.records || []).map((doc) => {
+      const type = DOCUMENT_TYPES[doc.type_key] || DOCUMENT_TYPES.other;
+      const actions = itemActions([
+        itemActionButton({ action: "documents-edit", id: doc.id, label: "Редактировать", icon: EDIT_ICON }),
+        itemActionButton({ action: "documents-attach", id: doc.id, label: "Прикрепить файл", icon: PAPERCLIP_ICON }),
+        itemActionButton({ action: "documents-delete", id: doc.id, label: "Удалить", icon: DELETE_ICON })
+      ].join("\n        "));
+      return `<article class="card vault-entry" data-action="documents-open" data-id="${esc(doc.id)}" role="button" tabindex="0" aria-label="Открыть документ ${esc(doc.title)}">
+        <div class="item-row">
+          <div class="item-main">
+            <div class="vault-entry-head"><h3 class="item-title">${esc(doc.title)}</h3><span class="day-chip">${esc(type.label)}</span></div>
+          </div>
+          ${actions}
+        </div>
+      </article>`;
+    }).join("");
+    return `<section class="vault-head"><h2 class="vault-title">Мои документы</h2>
+      <div class="vault-actions"><button class="primary" type="button" data-action="documents-add">Добавить</button><button class="secondary" type="button" data-action="vault-lock">Заблокировать</button></div></section>
+      ${documentsState.editing ? renderDocumentForm() : ""}
+      ${cards || '<section class="card"><p class="muted">Документов пока нет. Добавьте первый документ.</p></section>'}`;
+  }
+  function openVaultItem(id) {
+    const record = (vaultState.records || []).find((r) => r.id === id);
+    if (!record) { showToast("Запись не найдена. Обновите хранилище."); return; }
+    vaultState.detailId = id;
+    documentsState.detailId = null;
+    openDialog({ title: record.site || "Без названия", fields: renderVaultDetailFields(record), submitLabel: null });
+  }
+  function openDocumentItem(id) {
+    const doc = (documentsState.records || []).find((r) => r.id === id);
+    if (!doc) { showToast("Документ не найден. Обновите список."); return; }
+    documentsState.detailId = id;
+    vaultState.detailId = null;
+    openDialog({ title: doc.title || "Документ", fields: renderDocumentDetailFields(doc), submitLabel: null });
+  }
+
+  async function documentsSave() {
+    const editing = documentsState.editing;
+    const id = editing && editing.id ? editing.id : "d_" + crypto.randomUUID();
+    const typeKey = editing && editing.id ? (documentsState.records.find((r) => r.id === id)?.type_key || "other") : (document.getElementById("doc-type")?.value || "other");
+    const type = DOCUMENT_TYPES[typeKey] || DOCUMENT_TYPES.other;
+    const fields = type.fields.map(([key, label, secret]) => ({ key, label, secret: Boolean(secret), value: document.getElementById("doc-field-" + key)?.value || "" })).filter((f) => f.value);
+    const record = { title: (document.getElementById("doc-title")?.value || type.title).trim() || type.title, fields, notes: (document.getElementById("doc-notes")?.value || "").trim() };
+    if (typeKey === "other" && !record.title) { documentsState.saveError = "Введите название документа."; refreshVaultView(); return; }
+    try {
+      const formatVersion = 1;
+      const payload = await vaultEncryptBytes(vaultState.dek, new TextEncoder().encode(JSON.stringify(record)), documentAad(vaultState.vault.id, id, formatVersion));
+      const body = { type_key: typeKey, ciphertext: payload.ciphertext, iv: payload.iv, format_version: formatVersion };
+      if (editing && editing.id) await request(`/api/documents/${encodeURIComponent(id)}`, { method: "PATCH", body });
+      else await request("/api/documents", { method: "POST", body: { ...body, id } });
+      documentsState.loaded = false;
+      await loadDocuments();
+      documentsState.editing = null;
+      documentsState.saveError = "";
+      vaultTouch();
+    } catch (error) { documentsState.saveError = apiErrorMessage(error); }
+    refreshVaultView();
+  }
+  async function documentsUploadFile(docId, file) {
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { showToast("Файл больше 8 МБ. Выберите файл меньше — или сохраните скан в PDF меньшего размера."); return; }
+    try {
+      const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1] || ""); reader.onerror = () => reject(new Error("read")); reader.readAsDataURL(file); });
+      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      const result = await request(`/api/documents/${encodeURIComponent(docId)}/attachments`, { method: "POST", body: { filename: file.name, extension: ext, mime_type: file.type || "application/octet-stream", data } });
+      documentsState.attachments[docId] = [...(documentsState.attachments[docId] || []), result.item];
+      showToast("Файл прикреплён");
+    } catch (error) { showToast(apiErrorMessage(error)); }
+    refreshVaultView();
+  }
+  async function documentsHandleAction(action, btn) {
+    if (action === "documents-open") { openDocumentItem(btn.dataset.id); return; }
+    if (action === "documents-retry") { documentsState.loaded = false; documentsState.error = ""; refreshVaultView(); return; }
+    if (action === "documents-add") { documentsState.editing = {}; documentsState.saveError = ""; refreshVaultView(); return; }
+    if (action === "documents-cancel") { documentsState.editing = null; documentsState.saveError = ""; refreshVaultView(); return; }
+    if (action === "documents-save") return documentsSave();
+    if (action === "documents-attach") { const input = document.createElement("input"); input.type = "file"; input.onchange = () => documentsUploadFile(btn.dataset.id, input.files?.[0]); input.click(); return; }
+    if (action === "documents-edit") { const doc = documentsState.records.find((d) => d.id === btn.dataset.id); documentsState.editing = { id: btn.dataset.id, type_key: doc?.type_key }; documentsState.saveError = ""; refreshVaultView(); return; }
+    if (action === "documents-reveal") { const key = btn.dataset.id + ":" + btn.dataset.field; documentsState.revealed = documentsState.revealed === key ? null : key; refreshVaultView(); return; }
+    if (action === "documents-copy") { const doc = documentsState.records.find((d) => d.id === btn.dataset.id); const field = doc?.fields?.find((f) => f.key === btn.dataset.field); if (!field) return; try { await navigator.clipboard.writeText(String(field.value || "")); showToast("Скопировано. Значение может остаться в буфере обмена"); } catch { showToast("Не удалось скопировать"); } return; }
+    if (action === "documents-delete") { if (!confirm("Удалить документ и все его вложения?")) return; try { await request(`/api/documents/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" }); documentsState.records = documentsState.records.filter((d) => d.id !== btn.dataset.id); delete documentsState.attachments[btn.dataset.id]; } catch (error) { showToast(apiErrorMessage(error)); } refreshVaultView(); return; }
+    if (action === "documents-delete-att") { try { await request(`/api/documents/${encodeURIComponent(btn.dataset.id)}/attachments/${Number(btn.dataset.att)}`, { method: "DELETE" }); documentsState.attachments[btn.dataset.id] = (documentsState.attachments[btn.dataset.id] || []).filter((f) => Number(f.id) !== Number(btn.dataset.att)); } catch (error) { showToast(apiErrorMessage(error)); } refreshVaultView(); return; }
+    if (action === "documents-download") { try { const data = await request(`/api/documents/${encodeURIComponent(btn.dataset.id)}/attachments/${Number(btn.dataset.att)}/file`); const bytes = vaultB64ToBytes(data.data || ""); const blob = new Blob([bytes], { type: data.mime_type || "application/octet-stream" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = data.filename || "document"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); } catch (error) { showToast(apiErrorMessage(error)); } return; }
+  }
+
   function renderMemoriesBody() {
     if (memoriesView === "quotes") {
       const quotes = mergedArchive("quotes", appState.quotes || []);
@@ -7465,13 +8333,122 @@
     // Под-бар «Воспоминания / Заметки» появляется только в виде «Записи»,
     // как внутренний бар «Предстоящие / Выполненные» у планов.
     return `
-      ${renderSegment("diary", diaryView, [["memories", "Воспоминания"], ["notes", "Заметки"]], "is-sub")}
-      <div id="diary-body">${diaryView === "notes" ? renderNotesBody() : renderMemoriesList()}</div>
+      ${renderSegment("diary", diaryView, [["memories", "Воспоминания"], ["notes", "Заметки"], ["passwords", "Пароли"], ["documents", "Документы"]], "is-sub")}
+      <div id="diary-body">${diaryView === "passwords" || diaryView === "documents" ? renderVaultBody() : diaryView === "notes" ? renderNotesBody() : renderMemoriesList()}</div>
     `;
+  }
+
+
+  function escRegExp(value) { return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+  function searchFilterSummary() {
+    return searchState.tags.length + searchState.kinds.length + searchState.exts.length;
+  }
+
+  function renderSearchResults() {
+    if (searchState.loading && !searchState.items.length) return '<section class="card"><p class="muted">Ищем по всему дневнику…</p></section>';
+    if (searchState.error) return `<section class="card"><h3>Не удалось выполнить поиск</h3><p class="muted">${esc(searchState.error)}</p><button class="secondary full" type="button" data-action="search-retry">Повторить</button></section>`;
+    if (!searchState.items.length) return '<section class="card"><h3>Ничего не найдено</h3><p class="muted">Попробуйте изменить запрос или фильтры.</p></section>';
+    const cards = searchState.items.map((item) => {
+      const tagsHtml = typeof tagChipsHtml === "function" ? tagChipsHtml(item.tags || []) : "";
+      const attachments = (item.attachments || []).map((entry) => `<span class="day-chip is-muted">${esc(entry.filename || entry.extension)} · ${esc(entry.extension)}</span>`).join(" ");
+      const highlighted = esc(item.snippet || "").replace(new RegExp(escRegExp(searchState.q.trim()), "gi"), (m) => `<mark>${m}</mark>`);
+      return `<article class="card memory-card search-result" data-action="open-memory" data-id="${Number(item.id)}" role="button" tabindex="0" aria-label="Открыть воспоминание">
+        <div class="item-main">
+          <h3 class="item-title">${renderRichText(item.title || "Без названия")}</h3>
+          <div class="item-meta"><span class="day-chip is-muted">${esc(formatDay(item.day))}</span></div>
+          ${tagsHtml}
+          <p class="search-snippet">${searchState.q.trim() ? highlighted : esc(item.snippet || "")}</p>
+          ${attachments ? `<div class="search-attachments">${attachments}</div>` : ""}
+        </div>
+      </article>`;
+    }).join("");
+    return cards + (searchState.hasMore ? '<button class="secondary full" type="button" data-action="search-more">Показать ещё</button>' : "");
+  }
+
+  function renderSearchPanel() {
+    const tags = searchState.tagsList || [];
+    const tagBoxes = tags.length ? tags.map((tag) => `<label class="search-check"><input type="checkbox" data-search-tag="${Number(tag.id)}"${searchState.tags.includes(Number(tag.id)) ? " checked" : ""}> ${esc(tag.label)}</label>`).join("") : '<span class="muted">Тегов пока нет</span>';
+    const kindLabels = [["photo", "Фото"], ["document", "Документы"], ["video", "Видео"]];
+    const kinds = kindLabels.map(([value, label]) => `<label class="search-check"><input type="checkbox" data-search-kind="${value}"${searchState.kinds.includes(value) ? " checked" : ""}> ${label}</label>`).join("");
+    const exts = ["jpg", "png", "webp", "gif", "heic", "pdf", "txt", "csv", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "mp4", "webm"];
+    const extOptions = exts.map((ext) => `<option value="${ext}"${searchState.exts.includes(ext) ? " selected" : ""}>${ext}</option>`).join("");
+    return `<section class="search-panel" aria-label="Поиск по дневнику">
+      <div class="search-head"><h2 class="search-title">Поиск по дневнику</h2><button class="glass-btn search-close" type="button" data-action="search-close" aria-label="Закрыть поиск">×</button></div>
+      <label class="field"><span>Текст</span><input id="search-query" type="search" data-fmt="none" placeholder="Название или текст воспоминания" value="${esc(searchState.q)}"></label>
+      <div class="search-row">
+        <label class="field"><span>Искать</span><select id="search-scope"><option value="all"${searchState.scope === "all" ? " selected" : ""}>Везде</option><option value="title"${searchState.scope === "title" ? " selected" : ""}>Только в названии</option></select></label>
+        <label class="field"><span>Сортировка</span><select id="search-sort"><option value="date"${searchState.sort === "date" ? " selected" : ""}>По дате</option><option value="title"${searchState.sort === "title" ? " selected" : ""}>По названию</option></select></label>
+        <label class="field"><span>Порядок</span><select id="search-dir"><option value="desc"${searchState.dir === "desc" ? " selected" : ""}>По убыванию</option><option value="asc"${searchState.dir === "asc" ? " selected" : ""}>По возрастанию</option></select></label>
+      </div>
+      <div class="search-row">
+        <label class="field"><span>С даты</span><input id="search-from" type="date" value="${esc(searchState.from)}"></label>
+        <label class="field"><span>По дату</span><input id="search-to" type="date" value="${esc(searchState.to)}"></label>
+      </div>
+      <label class="field"><span>Расширения файлов</span><select id="search-ext" multiple size="4">${extOptions}</select></label>
+      <label class="field"><span>Вложения</span><select id="search-attachments"><option value=""${searchState.hasAttachments === "" ? " selected" : ""}>Все воспоминания</option><option value="with"${searchState.hasAttachments === "with" ? " selected" : ""}>С файлами</option><option value="without"${searchState.hasAttachments === "without" ? " selected" : ""}>Без файлов</option></select></label>
+      <div class="search-filters"><div class="search-filter-group"><span class="search-label">Вид вложений</span><div class="search-checks">${kinds}</div></div>
+      <div class="search-filter-group"><span class="search-label">Теги</span><div class="search-checks">${tagBoxes}</div></div></div>
+      <div id="search-results" aria-live="polite">${renderSearchResults()}</div>
+    </section>`;
+  }
+
+  function updateSearchResultsOnly() {
+    const box = document.getElementById("search-results");
+    if (box) box.innerHTML = renderSearchResults();
+  }
+
+  async function runSearch(append = false) {
+    if (!searchState.open) return null;
+    if (!append) { searchState.cursor = null; searchState.items = []; }
+    searchState.loading = true;
+    searchState.error = "";
+    updateSearchResultsOnly();
+    const seq = ++searchState.seq;
+    const params = new URLSearchParams();
+    if (searchState.q.trim()) params.set("q", searchState.q.trim());
+    if (searchState.scope === "title") params.set("scope", "title");
+    if (searchState.from) params.set("from", searchState.from);
+    if (searchState.to) params.set("to", searchState.to);
+    if (searchState.tags.length) params.set("tags", searchState.tags.join(","));
+    if (searchState.kinds.length) params.set("kind", searchState.kinds.join(","));
+    if (searchState.exts.length) params.set("ext", searchState.exts.join(","));
+    if (searchState.hasAttachments) params.set("has_attachments", searchState.hasAttachments);
+    params.set("sort", searchState.sort);
+    params.set("dir", searchState.dir);
+    if (append && searchState.cursor) params.set("cursor", searchState.cursor);
+    try {
+      const data = await request(`/api/search?${params.toString()}`);
+      if (seq !== searchState.seq) return null;
+      searchState.items = append ? [...searchState.items, ...(data.items || [])] : (data.items || []);
+      searchState.cursor = data.next_cursor || null;
+      searchState.hasMore = Boolean(data.has_more);
+    } catch (error) {
+      if (seq !== searchState.seq) return null;
+      searchState.error = apiErrorMessage(error);
+    } finally {
+      if (seq === searchState.seq) { searchState.loading = false; updateSearchResultsOnly(); }
+    }
+    return null;
+  }
+
+  function scheduleSearch() {
+    clearTimeout(searchState.timer);
+    searchState.timer = setTimeout(() => { runSearch(false); }, 300);
+  }
+
+  async function openSearch() {
+    searchState.open = true;
+    searchState.error = "";
+    if (!searchState.tagsLoaded) {
+      try { const data = await request("/api/tags"); searchState.tagsList = data.tags || []; searchState.tagsLoaded = true; } catch { searchState.tagsList = []; }
+    }
+    render();
   }
 
   // Список воспоминаний: прежний вид «Записи» до появления под-бара заметок.
   function renderMemoriesList() {
+    if (typeof searchState !== "undefined" && searchState.open) return renderSearchPanel();
     const recentMemories = appState.memories || [];
     return renderListTab(mergedArchive("memories", recentMemories), "add-memory", "Записать", "Воспоминание", "Сохраняйте тёплые воспоминания, к которым хочется возвращаться", memoryItem)
       + archiveMoreHtml("memories", recentMemories.length);
@@ -8077,7 +9054,8 @@
     const isMine = contactsView === "mine";
     const hasAny = (contactsState.mine || []).length || (contactsState.partner || []).length;
     const searching = Boolean(contactsSearch.trim());
-    const addButton = `<button class="primary full card-action" type="button" data-action="add-contact">Добавить контакт</button>`;
+    const contactsLocked = partnerMissing();
+    const addButton = `<button class="primary full card-action${contactsLocked ? " is-disabled" : ""}" type="button" data-action="add-contact"${contactsLocked ? ' aria-disabled="true"' : ""}>Добавить контакт</button>${contactsLocked ? '<p class="photo-note">Добавлять контакты можно, когда партнёр в пространстве. Дождитесь его возвращения.</p>' : ""}`;
     if (!(contactsView === "mine" ? contactsState.mine : contactsState.partner).length) {
       return isMine && !searching
         ? `<section class="card"><h3>Пока пусто</h3>
@@ -8328,6 +9306,11 @@
   // не теряется, ввод не прерывается.
   document.addEventListener("input", (e) => {
     const target = e.target;
+    if (target instanceof HTMLInputElement && target.id === "search-query") {
+      searchState.q = target.value;
+      scheduleSearch();
+      return;
+    }
     if (!(target instanceof HTMLInputElement) || target.id !== "contacts-search") return;
     contactsSearch = target.value;
     const list = document.getElementById("contacts-list");
@@ -8415,6 +9398,7 @@
         <div class="item-row">
           <div class="item-main">
             <h3 class="item-title">${renderRichText(item.title)}</h3>
+            ${typeof tagChipsHtml === "function" ? tagChipsHtml(item.tags || []) : ""}
             <div class="item-meta">
               <div class="item-when-line">
                 ${item.is_private ? `<span class="day-chip is-private">Личное</span>` : ""}
@@ -10137,7 +11121,17 @@
     return html;
   }
 
+  function debugMetricsEnabled() {
+    try {
+      return new URLSearchParams(window.location.search).has("debug") || localStorage.getItem("duoplan_debug") === "1";
+    } catch { return false; }
+  }
+
   function render() {
+    const renderStartedAt = debugMetricsEnabled() ? Date.now() : 0;
+    // Полная перезапись разметки сбрасывает позицию прокрутки — запоминаем её
+    // и возвращаем после монтирования, иначе минутный тик «прыгает» наверх.
+    const preservedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
     // Разметка ниже перезаписывается целиком — экземпляры капли снимаем
     // заранее, иначе они остались бы висеть на window-слушателях.
     destroySwitches();
@@ -10218,6 +11212,10 @@
     mountNotesLock();
     hydrateWishPhotos();
     hydrateMemoryPreviews();
+    if (preservedScrollY && (window.scrollY || document.documentElement.scrollTop || 0) !== preservedScrollY) {
+      window.scrollTo(0, preservedScrollY);
+    }
+    if (renderStartedAt) console.log(`[metric] render_ms=${Date.now() - renderStartedAt} tab=${currentTab}`);
   }
 
   // Анимация начисления XP в «Вашей истории»: карточка ритуала уже сменилась,
@@ -10750,13 +11748,16 @@
       return;
     }
     if (key === "diary") {
+      if (value !== "memories" && searchState.open) searchState.open = false;
       // Внутренний бар «Воспоминания / Заметки»: меняем только содержимое под
       // баром, капля и сам бар остаются живыми. Замок заметок живёт в теле —
       // вешаем его слушатели сразу после замены, иначе форма уходит нативным
       // сабмитом и перезагружает страницу.
       const body = document.getElementById("diary-body");
       if (!body) { render(); return; }
-      body.innerHTML = diaryView === "notes" ? renderNotesBody() : renderMemoriesList();
+      body.innerHTML = diaryView === "passwords" || diaryView === "documents" ? renderVaultBody() : diaryView === "notes" ? renderNotesBody() : renderMemoriesList();
+      if ((diaryView === "passwords" || diaryView === "documents") && vaultState.status === "idle") loadVaultState().then(() => refreshVaultView());
+      if (diaryView === "documents" && vaultState.status === "unlocked" && !documentsState.loaded) loadDocuments().then(() => refreshVaultView());
       instance?.setActive(value, true);
       document.querySelectorAll('.seg-switch[data-switch="diary"] .seg-switch-btn').forEach((btn) => {
         btn.setAttribute("aria-selected", String(btn.dataset.tab === value));
@@ -11328,6 +12329,17 @@
     if (photoBtn && dialogContext?.photo) {
       const ctx = dialogContext;
       const action = photoBtn.dataset.photoAction;
+      if (action === "cancel-upload") {
+        // Останавливаем цикл чанков на ближайшей проверке и просим сервер
+        // удалить незавершённую загрузку сразу, не дожидаясь TTL.
+        ctx.photo.cancelRequested = true;
+        setPhotoUploadStage(ctx, "Отменяем загрузку…");
+        const uploadId = ctx.photo.activeUploadId;
+        if (uploadId) {
+          request("/api/photos/upload/cancel", { method: "POST", body: { upload_id: uploadId } }).catch(() => {});
+        }
+        return;
+      }
       if (ctx.photo.busy) return;
       if (action === "pick") {
         dialogFields.querySelector("[data-photo-file]")?.click();
@@ -11343,7 +12355,10 @@
         renderPhotoBlock();
       } else if (action === "remove-new") {
         const index = Number(photoBtn.dataset.photoIndex);
-        if (Number.isInteger(index) && index >= 0) ctx.photo.items.splice(index, 1);
+        if (Number.isInteger(index) && index >= 0) {
+          const [removed] = ctx.photo.items.splice(index, 1);
+          releasePhotoPreview(removed);
+        }
         renderPhotoBlock();
       }
       return;
@@ -11623,6 +12638,20 @@
 
   // Спойлер в карточках раскрывается тапом (как в Telegram).
   // Сортировка «Кино»: смена критерия или фильтра типа перерисовывает список.
+  document.addEventListener("pointerdown", () => { if (vaultState.status === "unlocked") vaultTouch(); }, { passive: true });
+  window.addEventListener("offline", () => {
+    showToast("Интернет пропал. Действия пока не сохранятся — проверьте подключение.", { sticky: true });
+  });
+  window.addEventListener("online", () => {
+    showToast("Интернет снова работает. Можно продолжать.");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (vaultState.status !== "unlocked") return;
+    if (document.visibilityState === "hidden") {
+      clearTimeout(vaultState.bgTimer);
+      vaultState.bgTimer = setTimeout(() => { vaultLock(); refreshVaultView(); }, 60000);
+    } else { clearTimeout(vaultState.bgTimer); vaultTouch(); }
+  });
   document.addEventListener("change", (e) => {
     const select = e.target.closest?.('[data-action="movie-sort-key"]');
     if (select) setMovieSortKey(select.value);
@@ -11650,6 +12679,9 @@
     switchTab(btn.dataset.tab);
   });
 
+  searchButton?.addEventListener("click", () => {
+    if (searchState.open) { searchState.open = false; render(); } else { openSearch(); }
+  });
   pairButton?.addEventListener("click", () => {
     if (currentTab === "pair") {
       // Повторный тап по пилюле пары не уводит со вкладки: из «Желаний» и
@@ -11723,6 +12755,29 @@
   document.addEventListener("touchend", () => { menuSwipeStart = null; }, { passive: true });
   document.addEventListener("touchcancel", () => { menuSwipeStart = null; }, { passive: true });
 
+  document.addEventListener("change", (e) => {
+    const target = e.target;
+    if (target instanceof HTMLInputElement && target.dataset.docAttach) { documentsUploadFile(target.dataset.docAttach, target.files?.[0]); return; }
+    if (target instanceof HTMLSelectElement && target.id === "doc-type") { const current = documentsState.editing || {}; current.type_key = target.value; documentsState.editing = current; const title = document.getElementById("doc-title"); if (title) title.value = DOCUMENT_TYPES[target.value]?.title || "Документ"; refreshVaultView(); return; }
+    if (!(target instanceof HTMLElement) || !target.closest(".search-panel")) return;
+    if (target.id === "search-scope") searchState.scope = target.value;
+    else if (target.id === "search-sort") searchState.sort = target.value;
+    else if (target.id === "search-dir") searchState.dir = target.value;
+    else if (target.id === "search-from") searchState.from = target.value;
+    else if (target.id === "search-to") searchState.to = target.value;
+    else if (target.id === "search-ext") searchState.exts = Array.from(target.selectedOptions || []).map((opt) => opt.value);
+    else if (target.id === "search-attachments") searchState.hasAttachments = target.value;
+    else if (target.dataset.searchTag) {
+      const id = Number(target.dataset.searchTag);
+      searchState.tags = target.checked ? [...new Set([...searchState.tags, id])] : searchState.tags.filter((value) => value !== id);
+    } else if (target.dataset.searchKind) {
+      const kind = target.dataset.searchKind;
+      searchState.kinds = target.checked ? [...new Set([...searchState.kinds, kind])] : searchState.kinds.filter((value) => value !== kind);
+    } else return;
+    searchState.error = "";
+    runSearch(false);
+  });
+
   document.addEventListener("click", async (e) => {
     // Тап по фону открытого меню (не по пункту) — закрыть, не проваливаясь
     // в карточку: у карточки свой data-action, closest нашёл бы его.
@@ -11742,6 +12797,12 @@
     // Карточка в окне состава ведёт себя как обычная карточка кино.
     // Закрываем состав перед открытием нового окна — вложенный showModal недопустим.
     if (dialog?.open && dialogContext?.groupParts && MOVIE_CARD_DIALOG_ACTIONS.has(action)) dialog.close();
+    if (action.startsWith("vault-")) { await vaultHandleAction(action, btn); return; }
+    if (action.startsWith("documents-")) { await documentsHandleAction(action, btn); return; }
+    if (action === "search-toggle") { if (searchState.open) { searchState.open = false; render(); } else { openSearch(); } return; }
+    if (action === "search-close") { searchState.open = false; render(); return; }
+    if (action === "search-retry") { runSearch(false); return; }
+    if (action === "search-more") { runSearch(true); return; }
     if (action === "open-photo-viewer") {
       const ids = String(btn.dataset.photoIds || "").split(",").map((value) => Number(value)).filter((id) => Number.isInteger(id) && id > 0);
       const index = Math.max(0, Number(btn.dataset.photoIndex) || 0);
@@ -11854,6 +12915,10 @@
         shiftCalendarMonth(-1);
       } else if (action === "calendar-next") {
         shiftCalendarMonth(1);
+      } else if (action === "calendar-retry") {
+        calendarArchiveFailed = false;
+        await ensureCalendarArchive();
+        render();
       } else if (action === "calendar-day") {
         selectCalendarDay(btn.dataset.day);
       } else if (action === "show-in-calendar") {
@@ -11904,9 +12969,10 @@
             <label class="field"><span><input type="checkbox" name="monthly" data-requires-day data-excludes="yearly"> Повторять каждый месяц</span></label>
             <label class="field"><span><input type="checkbox" name="yearly" data-requires-day data-excludes="monthly"> Повторять каждый год</span></label>
             <label class="field"><span><input type="checkbox" name="is_private"> Личный — видите только вы</span></label>
+            ${tagsFieldHtml()}
             ${pairTimeHintHtml()}
           `,
-          onSubmit: (fd) => request("/api/tasks", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", yearly: fd.get("yearly") === "on", is_private: fd.get("is_private") === "on" } })
+          onSubmit: (fd) => request("/api/tasks", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", yearly: fd.get("yearly") === "on", is_private: fd.get("is_private") === "on", tags: parseTagsText(fd.get("tags")) } })
         });
       } else if (action === "add-goal") {
         // Цель: название + пункты выполнения. Строк одна, «Добавить пункт»
@@ -12006,23 +13072,26 @@
             <label class="field"><span><input type="checkbox" name="recurs" checked data-excludes="monthly"> Повторять каждый год</span></label>
             <label class="field"><span><input type="checkbox" name="show_years"> Отображать годы</span></label>
             <label class="field"><span><input type="checkbox" name="is_private"> Личная — видите только вы</span></label>
+            ${tagsFieldHtml()}
             ${pairTimeHintHtml()}
           `,
-          onSubmit: (fd) => request("/api/dates", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", recurs: fd.get("recurs") === "on", show_years: fd.get("show_years") === "on", is_private: fd.get("is_private") === "on" } })
+          onSubmit: (fd) => request("/api/dates", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", recurs: fd.get("recurs") === "on", show_years: fd.get("show_years") === "on", is_private: fd.get("is_private") === "on", tags: parseTagsText(fd.get("tags")) } })
         });
       } else if (action === "add-memory") {
-        const photo = createPhotoContext({ entityType: "memory", maxPhotos: 5 });
+        const photo = createPhotoContext({ entityType: "memory" });
         openDialog({
           photo,
           title: "Запись в дневник",
           fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Тёплый вечер у реки"></label>
            <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required placeholder="Сегодня был тёплый вечер…"></textarea></label>
            <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(calendarKeyFromDate(new Date(), pairTimeZone()))}"></label>
+           ${tagsFieldHtml()}
            ${pairTimeHintHtml()}
-           <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
+           <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>
+           ${attachmentBlockHtml()}`,
           onSubmit: async (fd) => {
             const ctx = dialogContext;
-            const body = { title: fd.get("title"), body: fd.get("body"), day: fd.get("day") };
+            const body = { title: fd.get("title"), body: fd.get("body"), day: fd.get("day"), tags: parseTagsText(fd.get("tags")) };
             let created;
             if (ctx?.photo?.createdEntityId) {
               const memoryId = Number(ctx.photo.createdEntityId);
@@ -12034,6 +13103,7 @@
             }
             try {
               const updated = await applyPhotoContextChanges(created.memory_id, ctx);
+              await uploadPendingAttachments(created.memory_id, ctx);
               if (ctx?.photo) ctx.photo.uploadFailed = false;
               return updated || created;
             } catch (error) {
@@ -12042,6 +13112,7 @@
             }
           }
         });
+        setupAttachmentForm(dialogContext);
       } else if (action === "add-note") {
         openDialog({
           title: "Новая заметка",
@@ -12060,7 +13131,7 @@
           }
         });
       } else if (action === "add-wish") {
-        const photo = createPhotoContext({ entityType: "wish", maxPhotos: 1 });
+        const photo = createPhotoContext({ entityType: "wish" });
         openDialog({
           photo,
           title: "Новое желание",
@@ -12159,8 +13230,9 @@
             <label class="field"><span>Дата рождения</span><input type="date" name="day" required></label>
             <label class="field"><span><input type="checkbox" name="show_years" data-show-years-always="1"> Отображать годы</span></label>
             <label class="field"><span><input type="checkbox" name="is_private"> Личное — видите только вы</span></label>
+            ${tagsFieldHtml()}
           `,
-          onSubmit: (fd) => request("/api/dates", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), kind: "birthday", show_years: fd.get("show_years") === "on", is_private: fd.get("is_private") === "on" } })
+          onSubmit: (fd) => request("/api/dates", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), kind: "birthday", show_years: fd.get("show_years") === "on", is_private: fd.get("is_private") === "on", tags: parseTagsText(fd.get("tags")) } })
         });
       } else if (action === "daily-done") {
         // Подтверждение: ритуал дня разовый на сутки и необратим — случайный
@@ -12732,13 +13804,60 @@
           showToast("Запись не найдена");
           return;
         }
-        const photoIds = memoryPhotoIds(item);
+        let manifest = { items: [], total: 0, next_cursor: null };
+        try {
+          manifest = await request(`/api/memories/${Number(item.id)}/attachments?limit=24`);
+        } catch (error) {
+          showToast(apiErrorMessage(error));
+        }
+        const galleryItems = [...(manifest.items || [])];
+        const galleryPhotoIds = galleryItems.filter((entry) => attachmentDisplayKind(entry) === "photo").map((entry) => Number(entry.id));
+        const byId = new Map(galleryItems.map((entry) => [`${entry.source || "photo"}:${entry.id}`, entry]));
+        const hydrateGalleryPhotos = () => {
+          dialogFields.querySelectorAll("[data-memory-photo]").forEach((container) => {
+            const photoId = Number(container.dataset.memoryPhoto);
+            if (container.dataset.hydrated === "1") return;
+            container.dataset.hydrated = "1";
+            hydratePhotoWhenVisible(container, () => hydrateMemoryPhoto(container, photoId, {
+              gallery: true,
+              render: (target, id, entry) => renderMemoryPhoto(target, id, entry, galleryPhotoIds)
+            }));
+          });
+        };
+        const bindAttachmentActions = () => {
+          dialogFields.querySelectorAll("[data-attachment-open]").forEach((button) => {
+            if (button.dataset.bound === "1") return;
+            button.dataset.bound = "1";
+            button.addEventListener("click", async () => {
+              const row = button.closest("[data-attachment-row]");
+              const entry = galleryItems.find((candidate) => Number(candidate.id) === Number(button.dataset.attachmentOpen) && candidate.source !== "photo");
+              if (!entry) return;
+              if (attachmentDisplayKind(entry) === "video") {
+                const opened = await openAttachmentEntry(entry);
+                if (opened?.url) {
+                  row.innerHTML = `<video class="memory-video-player" controls playsinline preload="metadata" src="${opened.url}"></video>`;
+                }
+                return;
+              }
+              await openAttachmentEntry(entry);
+            });
+          });
+          dialogFields.querySelectorAll("[data-attachment-download]").forEach((button) => {
+            if (button.dataset.bound === "1") return;
+            button.dataset.bound = "1";
+            button.addEventListener("click", (event) => {
+              event.stopPropagation();
+              const entry = galleryItems.find((candidate) => Number(candidate.id) === Number(button.dataset.attachmentDownload) && candidate.source !== "photo");
+              if (entry) downloadAttachmentEntry(entry);
+            });
+          });
+        };
         openDialog({
           title: "Запись дневника",
           fields: `
             ${item.title ? `<h3 class="memory-view-title">${renderRichText(item.title)}</h3>` : ""}
             <div class="memory-view-body">${renderRichText(item.body || "")}</div>
-            ${photoIds.map((photoId) => `<div class="memory-photo" data-memory-photo="${photoId}"><p class="photo-meta" data-photo-progress>0%</p></div>`).join("")}
+            <div data-memory-gallery>${memoryGalleryHtml(galleryItems, manifest.total || galleryItems.length)}</div>
             <div class="item-meta" style="margin-top:12px;">
               <span>${esc(item.display_name || "Партнёр")}</span>
               <span>· ${esc(formatDay(item.day))}</span>
@@ -12748,12 +13867,29 @@
           cancelLabel: "Закрыть",
           onSubmit: async () => appState
         });
-        dialogFields.querySelectorAll("[data-memory-photo]").forEach((container) => {
-          const photoId = Number(container.dataset.memoryPhoto);
-          hydrateMemoryPhoto(container, photoId, {
-            render: (target, id, entry) => renderMemoryPhoto(target, id, entry, photoIds)
+        let nextCursor = manifest.next_cursor || null;
+        const renderMore = () => {
+          const host = dialogFields.querySelector("[data-memory-gallery-more]");
+          if (!host) return;
+          host.innerHTML = nextCursor ? `<button type="button" class="secondary full memory-gallery-more-btn" data-load-more-attachments>Показать ещё</button>` : "";
+          host.querySelector("[data-load-more-attachments]")?.addEventListener("click", async () => {
+            if (!nextCursor) return;
+            const page = await request(`/api/memories/${Number(item.id)}/attachments?limit=24&cursor=${encodeURIComponent(nextCursor)}`);
+            nextCursor = page.next_cursor || null;
+            for (const entry of page.items || []) {
+              galleryItems.push(entry);
+              if (attachmentDisplayKind(entry) === "photo") galleryPhotoIds.push(Number(entry.id));
+            }
+            const galleryHost = dialogFields.querySelector("[data-memory-gallery]");
+            if (galleryHost) galleryHost.innerHTML = memoryGalleryHtml(galleryItems, page.total || manifest.total);
+            hydrateGalleryPhotos();
+            bindAttachmentActions();
+            renderMore();
           });
-        });
+        };
+        hydrateGalleryPhotos();
+        bindAttachmentActions();
+        renderMore();
       } else if (action === "open-note") {
         // Чтение личной заметки: тот же полноэкранный стиль, что у записи
         // дневника — без кнопки сохранения, закрытие плавающей «×».
@@ -12818,10 +13954,11 @@
               <label class="field"><span><input type="checkbox" name="monthly" data-requires-day data-excludes="yearly" ${Number(item.monthly) === 1 ? "checked" : ""}> Повторять каждый месяц</span></label>
               <label class="field"><span><input type="checkbox" name="yearly" data-requires-day data-excludes="monthly" ${Number(item.monthly) !== 1 && item.yearly ? "checked" : ""}> Повторять каждый год</span></label>
               ${ownsPrivacy ? `<label class="field"><span><input type="checkbox" name="is_private" ${item.is_private ? "checked" : ""}> Личный — видите только вы</span></label>` : ""}
+              ${tagsFieldHtml(item.tags || [])}
               ${pairTimeHintHtml()}
             `,
             onSubmit: async (fd) => {
-              const body = { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", yearly: fd.get("yearly") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined };
+              const body = { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", yearly: fd.get("yearly") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined, tags: parseTagsText(fd.get("tags")) };
               const state = await request(`/api/tasks/${id}`, { method: "PATCH", body });
               patchArchiveItem("tasks", id, body);
               return state;
@@ -12841,9 +13978,10 @@
                 <label class="field"><span>Дата рождения</span><input type="date" name="day" required value="${esc(item.day || "")}"></label>
                 <label class="field"><span><input type="checkbox" name="show_years" data-show-years-always="1" ${Number(item.show_years) === 1 ? "checked" : ""}> Отображать годы</span></label>
                 ${ownsPrivacy ? `<label class="field"><span><input type="checkbox" name="is_private" ${item.is_private ? "checked" : ""}> Личное — видите только вы</span></label>` : ""}
+                ${tagsFieldHtml(item.tags || [])}
               `,
               onSubmit: async (fd) => {
-                const body = { title: fd.get("title"), day: fd.get("day"), show_years: fd.get("show_years") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined };
+                const body = { title: fd.get("title"), day: fd.get("day"), show_years: fd.get("show_years") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined, tags: parseTagsText(fd.get("tags")) };
                 const state = await request(`/api/dates/${id}`, { method: "PATCH", body });
                 // PD-DATES-001: смена day меняет позицию в sortDateRows —
                 // точечный patch кэша оставил бы карточку на старом месте.
@@ -12865,10 +14003,11 @@
               <label class="field"><span><input type="checkbox" name="recurs" data-excludes="monthly" ${Number(item.monthly) === 1 ? "" : item.recurs ? "checked" : ""}> Повторять каждый год</span></label>
               <label class="field"><span><input type="checkbox" name="show_years" ${Number(item.show_years) === 1 ? "checked" : ""}> Отображать годы</span></label>
               ${ownsPrivacy ? `<label class="field"><span><input type="checkbox" name="is_private" ${item.is_private ? "checked" : ""}> Личная — видите только вы</span></label>` : ""}
+              ${tagsFieldHtml(item.tags || [])}
               ${pairTimeHintHtml()}
             `,
             onSubmit: async (fd) => {
-              const body = { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", recurs: fd.get("recurs") === "on", show_years: fd.get("show_years") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined };
+              const body = { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", recurs: fd.get("recurs") === "on", show_years: fd.get("show_years") === "on", is_private: ownsPrivacy ? fd.get("is_private") === "on" : undefined, tags: parseTagsText(fd.get("tags")) };
               const state = await request(`/api/dates/${id}`, { method: "PATCH", body });
               // PD-DATES-001: day/time/recurs меняют sortDateRows — обновляем
               // архив целиком, а не точечный patch устаревшей позиции.
@@ -12878,22 +14017,31 @@
             }
           });
         } else if (type === "memories") {
-          const photo = createPhotoContext({ entityType: "memory", maxPhotos: 5, existing: memoryPhotoIds(item) });
+          const photo = createPhotoContext({ entityType: "memory", existing: memoryPhotoIds(item) });
           photo.createdEntityId = Number(id) || 0;
+          let existingAttachments = [];
+          try {
+            const manifest = await request(`/api/memories/${Number(id)}/attachments?limit=200`);
+            existingAttachments = (manifest.items || []).filter((entry) => attachmentDisplayKind(entry) !== "photo");
+          } catch {}
           openDialog({
             title: "Редактировать запись",
             photo,
             fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Без заголовка" value="${esc(item.title || "")}"></label>
              <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required>${esc(item.body || "")}</textarea></label>
              <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(item.day || "")}"></label>
+             ${tagsFieldHtml(item.tags || [])}
              ${pairTimeHintHtml()}
-             <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
+             <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>
+             ${existingAttachments.length ? `<div class="memory-attachment-list" data-existing-attachments>${existingAttachments.map((entry) => `<div class="memory-attachment-row"><span class="memory-doc-open">${esc(entry.filename)}</span><button type="button" class="secondary" data-attachment-delete="${Number(entry.id)}">Удалить</button></div>`).join("")}</div>` : ""}
+             ${attachmentBlockHtml()}`,
             onSubmit: async (fd) => {
               const ctx = dialogContext;
-              const body = { body: fd.get("body"), title: fd.get("title"), day: fd.get("day") };
+              const body = { body: fd.get("body"), title: fd.get("title"), day: fd.get("day"), tags: parseTagsText(fd.get("tags")) };
               let state = await request(`/api/memories/${id}`, { method: "PATCH", body });
               try {
                 const updated = await applyPhotoContextChanges(id, ctx);
+                await uploadPendingAttachments(id, ctx);
                 if (updated) state = updated;
               } catch (error) {
                 markPhotoUploadFailed(ctx, error);
@@ -12905,6 +14053,17 @@
               await revalidateArchiveCache();
               return state;
             }
+          });
+          setupAttachmentForm(dialogContext);
+          dialogFields.querySelectorAll("[data-attachment-delete]").forEach((button) => {
+            button.addEventListener("click", async () => {
+              try {
+                await request(`/api/attachments/${Number(button.dataset.attachmentDelete)}`, { method: "DELETE" });
+                button.closest(".memory-attachment-row")?.remove();
+              } catch (error) {
+                showDialogError(error);
+              }
+            });
           });
         } else if (type === "notes") {
           openDialog({
@@ -12924,7 +14083,7 @@
             }
           });
         } else if (type === "wishes") {
-          const photo = createPhotoContext({ entityType: "wish", maxPhotos: 1, existing: item.photo_id ? [item.photo_id] : [], isPrivate: Number(item.is_private) === 1 });
+          const photo = createPhotoContext({ entityType: "wish", existing: item.photo_id ? [item.photo_id] : [], isPrivate: Number(item.is_private) === 1 });
           photo.createdEntityId = Number(id) || 0;
           openDialog({
             photo,
@@ -13441,12 +14600,11 @@
       for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
       return true;
     }
-    const aKeys = Object.keys(a).sort();
-    const bKeys = Object.keys(b).sort();
-    if (aKeys.length !== bKeys.length) return false;
+    const aKeys = Object.keys(a);
+    if (aKeys.length !== Object.keys(b).length) return false;
     for (let i = 0; i < aKeys.length; i++) {
       const k = aKeys[i];
-      if (k !== bKeys[i] || !deepEqual(a[k], b[k])) return false;
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqual(a[k], b[k])) return false;
     }
     return true;
   }
@@ -13565,9 +14723,9 @@
       // полные архивы (все фильмы/сериалы) и состав групп. silent-варианты не
       // перерисовывают экран и не показывают ошибок — render() ниже нарисует
       // уже готовые данные; при сбое предзагрузки вкладка догрузит их сама.
-      // Параллельно идёт повторная сверка /api/state: если партнёр изменил
-      // карточку, пока грузились архивы, подхватываем правку до старта.
-      let stateCheck = null;
+      // Состояние только что получено первым запросом — повторная сверка на
+      // старте тратила лишний вызов Serverless; изменения партнёра догонит
+      // минутный тик.
       await Promise.all([
         preloadPairAvatars(),
         appState?.user?.gender === "female" && appState?.pair
@@ -13575,16 +14733,8 @@
           : Promise.resolve(),
         loadHealth({ silent: true }),
         appState?.pair?.user_b ? loadContacts({ silent: true }) : Promise.resolve(),
-        preloadAllArchives(),
-        request("/api/state").then((next) => { stateCheck = next; }).catch(() => {})
+        preloadAllArchives()
       ]);
-      if (stateCheck && !deepEqual(stateCheck, appState)) {
-        const pairChanged = (stateCheck?.pair?.id ?? null) !== (appState?.pair?.id ?? null);
-        appState = stateCheck;
-        syncArchiveCachePair();
-        if (pairChanged) await preloadAllArchives();
-        else await revalidateArchiveCache();
-      }
       applyDeepLink();
       render();
       updateDroplet("home", false);

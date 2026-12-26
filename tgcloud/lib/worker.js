@@ -30,7 +30,7 @@ function dailyAction(pairId, day) {
   return DAILY_ACTIONS[seed % DAILY_ACTIONS.length];
 }
 
-const APP_VERSION = "2026.12.26.1";
+const APP_VERSION = "2026.12.26.20";
 // Версия схемы SQLite — дата последнего изменения структуры таблиц, формат YYYY.MM.DD
 // (суффикс .N — вторая и дальнейшие смены схемы за тот же день: строка обязана
 // отличаться от уже записанной в app_meta, иначе ensureSchema пропустит ALTER'ы
@@ -38,7 +38,7 @@ const APP_VERSION = "2026.12.26.1";
 // Она не может опережать текущую дату: записанная «на будущее» версия совпадёт
 // с проверкой в ensureSchema() раньше, чем схема реально изменится, и следующая
 // миграция с той же датой будет молча пропущена. На релизе обе версии совпадают.
-const DB_SCHEMA_VERSION = "2026.12.26.1";
+const DB_SCHEMA_VERSION = "2026.12.26.20";
 // Версия схемы, в которой впервые появился бэкфилл категорий шеринга Фло
 // (migrations/0042). Базы с уже записанной версией не младше неё прогоняли
 // backfill раньше — повторять UPDATE нельзя: он затирает выбор категорий
@@ -255,6 +255,14 @@ function startPayload(text) {
 
 // Минимальный разбор http(s)-адреса: глобального URL в рантайме нет, а нужны
 // только protocol/pathname/origin и searchParams.get/set/toString.
+function decodeQueryComponent(value) {
+  try { return decodeURIComponent(value); }
+  catch (error) {
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+}
+
 function parseUrlString(raw) {
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(String(raw || ""));
   if (!match) return null;
@@ -266,8 +274,11 @@ function parseUrlString(raw) {
   for (const pair of (match[4] || "").slice(1).split("&")) {
     if (!pair) continue;
     const index = pair.indexOf("=");
-    const key = decodeURIComponent(index >= 0 ? pair.slice(0, index) : pair);
-    const value = decodeURIComponent(index >= 0 ? pair.slice(index + 1) : "");
+    // Некорректный percent-encoding отклоняем целиком, а не подменяем
+    // частично декодированным значением: wishUrl вернёт 400 INVALID_URL.
+    const key = decodeQueryComponent(index >= 0 ? pair.slice(0, index) : pair);
+    const value = decodeQueryComponent(index >= 0 ? pair.slice(index + 1) : "");
+    if (key === null || value === null) return null;
     query.set(key, value);
   }
   const searchParams = {
@@ -1815,14 +1826,58 @@ function photoUploadBytesEqual(a, b) {
   return true;
 }
 
-async function photoUploadCleanupExpired(env) {
+// A-2: просроченные чанковые загрузки и их BLOB-чанки должны удаляться
+// периодическим cron независимо от активности пользователя. Возвращает счётчики
+// для метрик; при options.rethrow пробрасывает сбой (использует cron).
+export async function photoUploadCleanupExpired(env, options = {}) {
   const cutoff = now();
+  let uploads = 0;
+  let chunks = 0;
   try {
-    await env.DB.prepare("DELETE FROM photo_upload_chunks WHERE upload_id IN (SELECT id FROM photo_uploads WHERE expires_at < ?)").bind(cutoff).run();
-    await env.DB.prepare("DELETE FROM photo_uploads WHERE expires_at < ?").bind(cutoff).run();
+    const expired = await env.DB.prepare("SELECT id FROM photo_uploads WHERE expires_at < ?").bind(cutoff).all();
+    const ids = (expired.results || []).map((row) => String(row.id)).filter(Boolean);
+    for (let start = 0; start < ids.length; start += 90) {
+      const chunk = ids.slice(start, start + 90);
+      const deleted = await env.DB.prepare(`DELETE FROM photo_upload_chunks WHERE upload_id IN (${chunk.map(() => "?").join(",")})`)
+        .bind(...chunk).run();
+      chunks += Number(deleted?.meta?.changes || 0);
+    }
+    if (ids.length) {
+      const deleted = await env.DB.prepare("DELETE FROM photo_uploads WHERE expires_at < ?").bind(cutoff).run();
+      uploads += Number(deleted?.meta?.changes || 0);
+    }
+    // Сиротские чанки без родительской строки: FK на Serverless не обеспечиваются.
+    // Условие безопасно — при штатном порядке записей сначала создаётся родитель.
+    const orphanUploadChunks = await env.DB.prepare(
+      "DELETE FROM photo_upload_chunks WHERE upload_id NOT IN (SELECT id FROM photo_uploads)"
+    ).run();
+    chunks += Number(orphanUploadChunks?.meta?.changes || 0);
+    const orphanPhotoChunks = await env.DB.prepare(
+      "DELETE FROM photo_data_chunks WHERE photo_id NOT IN (SELECT id FROM photos)"
+    ).run();
+    chunks += Number(orphanPhotoChunks?.meta?.changes || 0);
+    const expiredAttachments = await env.DB.prepare("SELECT id FROM memory_attachment_uploads WHERE expires_at < ?").bind(cutoff).all();
+    const attachmentIds = (expiredAttachments.results || []).map((row) => String(row.id)).filter(Boolean);
+    for (let start = 0; start < attachmentIds.length; start += 90) {
+      const chunk = attachmentIds.slice(start, start + 90);
+      const deleted = await env.DB.prepare(`DELETE FROM memory_attachment_upload_chunks WHERE upload_id IN (${chunk.map(() => "?").join(",")})`)
+        .bind(...chunk).run();
+      chunks += Number(deleted?.meta?.changes || 0);
+    }
+    if (attachmentIds.length) {
+      const deleted = await env.DB.prepare("DELETE FROM memory_attachment_uploads WHERE expires_at < ?").bind(cutoff).run();
+      uploads += Number(deleted?.meta?.changes || 0);
+    }
+    const orphanAttachmentChunks = await env.DB.prepare(
+      "DELETE FROM memory_attachment_chunks WHERE attachment_id NOT IN (SELECT id FROM memory_attachments)"
+    ).run();
+    chunks += Number(orphanAttachmentChunks?.meta?.changes || 0);
+    return { uploads, chunks };
   } catch (error) {
     if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
     photoLog("cleanup", "photo_upload_cleanup_failed", { error: String(error?.message || error) });
+    if (options.rethrow) throw error;
+    return { uploads, chunks, error: String(error?.message || error) };
   }
 }
 
@@ -1876,13 +1931,6 @@ async function photoUploadInit(env, user, body, requestId) {
   if (entityType === "wish" && Number(memory.owner_id) !== Number(user.tg_id)) {
     throw new HttpError(403, "Желание принадлежит партнёру", "WISH_NOT_OWNER");
   }
-  if (entityType === "memory") {
-    const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?")
-      .bind(entityId).first();
-    if (Number(countRow?.n || 0) >= MEMORY_PHOTO_LIMIT) {
-      throw new HttpError(409, "К воспоминанию можно приложить не больше 5 фото", "PHOTO_LIMIT_REACHED");
-    }
-  }
   const filename = photoFilename(body.filename);
   const declaredMime = String(body.mime_type || "").toLowerCase();
   if (!PHOTO_TYPES[declaredMime]) throw new HttpError(415, "Этот формат изображения не поддерживается", "PHOTO_TYPE_UNSUPPORTED");
@@ -1891,13 +1939,15 @@ async function photoUploadInit(env, user, body, requestId) {
     throw new HttpError(400, "Расширение файла не соответствует изображению", "PHOTO_EXTENSION_MISMATCH");
   }
   const size = Number(body.size);
-  if (!Number.isFinite(size) || !Number.isInteger(size) || size <= 0) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
-  if (size > MAX_PHOTO_BYTES) throw new HttpError(413, "Файл больше 16 МБ", "PHOTO_TOO_LARGE");
+  if (!Number.isSafeInteger(size) || size <= 0) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
   const suppliedSha = body.sha256 === undefined || body.sha256 === null ? null : String(body.sha256).toLowerCase();
   if (suppliedSha && !/^[a-f0-9]{64}$/.test(suppliedSha)) throw new HttpError(400, "Некорректная контрольная сумма файла", "INVALID_PHOTO_CHECKSUM");
   const operationId = body.operation_id === undefined || body.operation_id === null ? null : String(body.operation_id).slice(0, 120);
   const chunkSize = PHOTO_UPLOAD_CHUNK_SIZE;
   const totalChunks = Math.ceil(photoUploadBase64Length(size) / chunkSize);
+  if (!Number.isSafeInteger(totalChunks) || totalChunks <= 0) {
+    throw new HttpError(400, "Размер файла слишком велик для чанковой загрузки", "PHOTO_UPLOAD_TOO_LARGE");
+  }
   const uploadId = makePhotoUploadId();
   const stamp = now();
   try {
@@ -1908,7 +1958,7 @@ async function photoUploadInit(env, user, body, requestId) {
     throw error;
   }
   photoLog(requestId, "photo_upload_init", { uploadId, size, bytes: size, totalChunks, chunkSize });
-  return json({ upload_id: uploadId, chunk_size: chunkSize, total_chunks: totalChunks, max_file_bytes: MAX_PHOTO_BYTES });
+  return json({ upload_id: uploadId, chunk_size: chunkSize, total_chunks: totalChunks });
 }
 
 async function photoUploadChunk(env, user, body, requestId) {
@@ -1921,7 +1971,7 @@ async function photoUploadChunk(env, user, body, requestId) {
   const index = Number(body.index);
   const rawData = String(body.data_base64);
   const data = rawData;
-  if (!Number.isInteger(index) || index < 0 || index > 9999) throw new HttpError(400, "Некорректный номер части загрузки", "INVALID_UPLOAD_CHUNK");
+  if (!Number.isSafeInteger(index) || index < 0) throw new HttpError(400, "Некорректный номер части загрузки", "INVALID_UPLOAD_CHUNK");
   const { meta } = await photoUploadMetaForUser(env, user, uploadId);
   if (index >= Number(meta.total_chunks)) throw new HttpError(400, "Некорректный номер части загрузки", "INVALID_UPLOAD_CHUNK");
   const expectedBase64Length = photoUploadChunkBase64Length(meta, index);
@@ -2023,15 +2073,7 @@ async function savePhotoForMemory(env, user, pair, details, bytes, requestId) {
       throw error;
     }
   }
-  if (details.entityType === "memory") {
-    const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?")
-      .bind(details.entityId).first();
-    if (Number(countRow?.n || 0) >= MEMORY_PHOTO_LIMIT) {
-      throw new HttpError(409, "К воспоминанию можно приложить не больше 5 фото", "PHOTO_LIMIT_REACHED");
-    }
-  }
   if (!bytes.length) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
-  if (bytes.length > MAX_PHOTO_BYTES) throw new HttpError(413, "Файл больше 16 МБ", "PHOTO_TOO_LARGE");
   const detected = detectPhotoType(bytes);
   if (!detected) throw new HttpError(415, "Содержимое файла не является поддерживаемым изображением", "PHOTO_TYPE_UNSUPPORTED");
   const declaredFamily = details.declaredMime === "image/heif" ? "image/heic" : details.declaredMime;
@@ -2055,9 +2097,6 @@ async function savePhotoForMemory(env, user, pair, details, bytes, requestId) {
   } catch (error) {
     photoLogFailure(requestId, "photo_insert_failed", error, { entity_id: details.entityId, size: bytes.length });
     if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
-    if (/PHOTO_LIMIT_REACHED/.test(String(error?.message || error))) {
-      throw new HttpError(409, "К воспоминанию можно приложить не больше 5 фото", "PHOTO_LIMIT_REACHED");
-    }
     if (operationId && /UNIQUE|constraint/i.test(String(error?.message || error))) {
       const raced = await env.DB.prepare("SELECT id,filename,extension,mime_type,size,sha256 FROM photos WHERE pair_id=? AND operation_id=?")
         .bind(pair.id, operationId).first();
@@ -2086,7 +2125,13 @@ async function savePhotoForMemory(env, user, pair, details, bytes, requestId) {
       throw new HttpError(500, "Не удалось сохранить фотографию", "PHOTO_SAVE_FAILED");
     }
   }
-  let photo = { id: photoId, filename: details.filename, extension: details.extension, mime_type: details.declaredMime, size: bytes.length, sha256: digest };
+  const photo = { id: photoId, filename: details.filename, extension: details.extension, mime_type: details.declaredMime, size: bytes.length, sha256: digest };
+  return await attachSavedPhoto(env, pair, details, memory, photoId, photo, requestId);
+}
+
+async function attachSavedPhoto(env, pair, details, memory, photoId, initialPhoto, requestId) {
+  let photo = initialPhoto;
+  let resultPhotoId = photoId;
   const previousId = Number(memory.photo_id || 0);
   try {
     if (details.entityType === "memory") {
@@ -2108,7 +2153,12 @@ async function savePhotoForMemory(env, user, pair, details, bytes, requestId) {
           await photoDeleteById(env, photoId).catch((cleanupError) => console.error("photo cleanup failed", cleanupError));
           const winner = winnerId ? await photoRecord(env, winnerId) : null;
           photoLog(requestId, "photo_wish_replace_lost", { photo_id: photoId, winner_id: winnerId });
-          if (winner) photo = photoInfoFromRow(winner);
+          // Инвариант A-4: photoId и photo описывают одну существующую запись.
+          // Проигравшая загрузка возвращает фактического победителя, только
+          // если он ещё прикреплён к желанию и не удалён; иначе — null.
+          const stillAttached = winner && Number(current.photo_id) === winnerId;
+          photo = stillAttached ? photoInfoFromRow(winner) : null;
+          resultPhotoId = stillAttached ? winnerId : 0;
         }
       }
     }
@@ -2123,7 +2173,141 @@ async function savePhotoForMemory(env, user, pair, details, bytes, requestId) {
   if (details.entityType === "wish" && previousId && previousId !== photoId) {
     await deletePhotoIfUnreferenced(env, previousId).catch((cleanupError) => console.error("photo cleanup failed", cleanupError));
   }
-  return { photoId, photo, replayed: false };
+  return { photoId: resultPhotoId, photo, replayed: false };
+}
+
+// P1.1: финализация чанковой загрузки без сборки всего файла в один буфер.
+// Каждый чанк декодируется и хешируется по одному; в БД данные копируются
+// отдельными строками photo_data_chunks.
+async function savePhotoFromUpload(env, user, pair, details, meta, uploadId, requestId) {
+  const { row: memory } = await photoTargetRow(env, pair, details.entityType, details.entityId);
+  if (!memory) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+  if (details.entityType === "wish" && Number(memory.owner_id) !== Number(user.tg_id)) {
+    throw new HttpError(403, "Желание принадлежит партнёру", "WISH_NOT_OWNER");
+  }
+  const operationId = details.operationId ? String(details.operationId).slice(0, 120) : null;
+  if (operationId) {
+    try {
+      const existing = await env.DB.prepare("SELECT id,filename,extension,mime_type,size,sha256 FROM photos WHERE pair_id=? AND operation_id=?")
+        .bind(pair.id, operationId).first();
+      if (existing) {
+        photoLog(requestId, "photo_operation_replay", { photo_id: Number(existing.id), entity_type: details.entityType, entity_id: details.entityId });
+        return { photoId: Number(existing.id), photo: photoInfoFromRow(existing), replayed: true };
+      }
+    } catch (error) {
+      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+      throw error;
+    }
+  }
+  const totalSize = Number(meta.size);
+  const totalChunks = Number(meta.total_chunks);
+  const hasher = createSha256();
+  const inline = totalSize <= PHOTO_INLINE_MAX_BYTES;
+  const inlineParts = [];
+  let head = new Uint8Array(0);
+  let received = 0;
+  for (let index = 0; index < totalChunks; index += 1) {
+    let row;
+    try {
+      row = await env.DB.prepare("SELECT size,data FROM photo_upload_chunks WHERE upload_id=? AND chunk_index=?").bind(uploadId, index).first();
+    } catch (error) {
+      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+      throw error;
+    }
+    if (!row) throw new HttpError(400, `Загружены не все части фотографии (${index} из ${totalChunks})`, "PHOTO_UPLOAD_INCOMPLETE");
+    const expectedBytes = photoUploadExpectedChunkBytes(meta, index);
+    const chunk = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data || []);
+    if (Number(row.size) !== expectedBytes || chunk.length !== expectedBytes) {
+      throw new HttpError(400, "Размер части не совпал с ожидаемым", "PHOTO_CHUNK_SIZE_MISMATCH");
+    }
+    if (received + chunk.length > totalSize) throw new HttpError(400, "Размер фотографии не совпал с загруженным файлом", "PHOTO_SIZE_MISMATCH");
+    hasher.update(chunk);
+    if (index === 0) head = chunk.slice(0, Math.min(chunk.length, 64));
+    if (inline) inlineParts.push(chunk.slice());
+    received += chunk.length;
+  }
+  if (received !== totalSize) throw new HttpError(400, "Размер фотографии не совпал с загруженным файлом", "PHOTO_SIZE_MISMATCH");
+  if (!totalSize) throw new HttpError(400, "Файл пустой", "PHOTO_EMPTY");
+  const detected = detectPhotoType(head);
+  if (!detected) throw new HttpError(415, "Содержимое файла не является поддерживаемым изображением", "PHOTO_TYPE_UNSUPPORTED");
+  const declaredFamily = details.declaredMime === "image/heif" ? "image/heic" : details.declaredMime;
+  const detectedFamily = detected === "image/heif" ? "image/heic" : detected;
+  if (declaredFamily !== detectedFamily) {
+    throw new HttpError(400, "Тип файла не соответствует содержимому", "PHOTO_TYPE_MISMATCH");
+  }
+  if (!details.extension || !PHOTO_TYPES[details.declaredMime].ext.includes(details.extension)) {
+    throw new HttpError(400, "Расширение файла не соответствует изображению", "PHOTO_EXTENSION_MISMATCH");
+  }
+  const digest = hasher.digestHex();
+  if (details.expectedSha256 && String(details.expectedSha256).toLowerCase() !== digest) {
+    throw new HttpError(400, "Контрольная сумма загруженного файла не совпала", "PHOTO_CHECKSUM_MISMATCH");
+  }
+  let inlineBytes = new Uint8Array(0);
+  if (inline) {
+    inlineBytes = new Uint8Array(totalSize);
+    let offset = 0;
+    for (const part of inlineParts) {
+      inlineBytes.set(part, offset);
+      offset += part.length;
+    }
+  }
+  let inserted;
+  try {
+    inserted = await env.DB.prepare("INSERT INTO photos(pair_id,owner_id,entity_type,entity_id,filename,extension,mime_type,size,sha256,data,operation_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")
+      .bind(pair.id, user.tg_id, details.entityType, details.entityId, details.filename, details.extension, details.declaredMime, totalSize, digest, inlineBytes, operationId, now()).first();
+  } catch (error) {
+    photoLogFailure(requestId, "photo_insert_failed", error, { entity_id: details.entityId, size: totalSize });
+    if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+    if (operationId && /UNIQUE|constraint/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare("SELECT id,filename,extension,mime_type,size,sha256 FROM photos WHERE pair_id=? AND operation_id=?")
+        .bind(pair.id, operationId).first();
+      if (raced) {
+        photoLog(requestId, "photo_operation_replay", { photo_id: Number(raced.id), entity_type: details.entityType, entity_id: details.entityId });
+        return { photoId: Number(raced.id), photo: photoInfoFromRow(raced), replayed: true };
+      }
+    }
+    throw new HttpError(500, "Не удалось сохранить фотографию", "PHOTO_SAVE_FAILED");
+  }
+  const photoId = Number(inserted?.id);
+  if (!photoId) throw new HttpError(500, "Не удалось сохранить фотографию", "PHOTO_SAVE_FAILED");
+  if (!inline) {
+    try {
+      // Потоковое перепаковывание в строки по PHOTO_STORAGE_CHUNK_BYTES:
+      // рабочий буфер ограничен одним сохранённым чанком.
+      const pending = new Uint8Array(PHOTO_STORAGE_CHUNK_BYTES);
+      let pendingLen = 0;
+      let chunkIndex = 0;
+      const flushPayload = async () => {
+        if (!pendingLen) return;
+        const part = pending.slice(0, pendingLen);
+        await env.DB.prepare("INSERT INTO photo_data_chunks(photo_id,chunk_index,size,data) VALUES(?,?,?,?)")
+          .bind(photoId, chunkIndex, part.length, part).run();
+        chunkIndex += 1;
+        pendingLen = 0;
+      };
+      for (let index = 0; index < totalChunks; index += 1) {
+        const row = await env.DB.prepare("SELECT data FROM photo_upload_chunks WHERE upload_id=? AND chunk_index=?").bind(uploadId, index).first();
+        const part = row?.data instanceof Uint8Array ? row.data : new Uint8Array(row?.data || []);
+        let offset = 0;
+        while (offset < part.length) {
+          const take = Math.min(PHOTO_STORAGE_CHUNK_BYTES - pendingLen, part.length - offset);
+          pending.set(part.subarray(offset, offset + take), pendingLen);
+          pendingLen += take;
+          offset += take;
+          if (pendingLen === PHOTO_STORAGE_CHUNK_BYTES) await flushPayload();
+        }
+      }
+      await flushPayload();
+      photoLog(requestId, "photo_chunks_stored", { photo_id: photoId, size: totalSize });
+    } catch (error) {
+      photoLogFailure(requestId, "photo_chunks_store_failed", error, { photo_id: photoId, size: totalSize });
+      await photoDeleteById(env, photoId).catch((cleanupError) => console.error("photo cleanup failed", cleanupError));
+      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+      throw new HttpError(500, "Не удалось сохранить фотографию", "PHOTO_SAVE_FAILED");
+    }
+  }
+  const photo = { id: photoId, filename: details.filename, extension: details.extension, mime_type: details.declaredMime, size: totalSize, sha256: digest };
+  return await attachSavedPhoto(env, pair, details, memory, photoId, photo, requestId);
 }
 
 const PHOTO_COMPLETED_TTL = 24 * 3600;
@@ -2135,8 +2319,12 @@ async function photoUploadReleaseClaim(env, uploadId) {
 
 async function photoUploadMarkCompleted(env, uploadId, photoId, resultJson) {
   const stamp = now();
-  await env.DB.prepare("UPDATE photo_uploads SET status='completed', result_photo_id=?, result_json=?, completed_at=?, expires_at=? WHERE id=?")
-    .bind(Number(photoId) || null, resultJson || null, stamp, stamp + PHOTO_COMPLETED_TTL, uploadId).run();
+  // A-4: существование фото проверяется в том же UPDATE, что фиксирует
+  // result_photo_id — отдельный SELECT оставлял окно гонки с удалением.
+  const candidateId = Number(photoId) || 0;
+  const row = await env.DB.prepare("UPDATE photo_uploads SET status='completed', result_photo_id=CASE WHEN ? > 0 AND EXISTS (SELECT 1 FROM photos WHERE id=?) THEN ? ELSE NULL END, result_json=?, completed_at=?, expires_at=? WHERE id=? RETURNING result_photo_id")
+    .bind(candidateId, candidateId, candidateId, resultJson || null, stamp, stamp + PHOTO_COMPLETED_TTL, uploadId).first();
+  return Number(row?.result_photo_id || 0) || null;
 }
 
 async function photoUploadCompletedResponse(env, user, meta) {
@@ -2151,7 +2339,7 @@ async function photoUploadCompletedResponse(env, user, meta) {
   const photoId = Number(meta.result_photo_id || 0);
   const row = photoId ? await photoRecord(env, photoId) : null;
   const stateResult = await state(env, user.tg_id);
-  return { ...stateResult, ...(row ? { photo: photoInfoFromRow(row) } : {}) };
+  return { ...stateResult, photo: row ? photoInfoFromRow(row) : null };
 }
 
 async function photoUploadFinish(env, user, body, requestId) {
@@ -2178,44 +2366,8 @@ async function photoUploadFinish(env, user, body, requestId) {
   }
   let saved;
   try {
-    const totalChunks = Number(meta.total_chunks);
-    let chunkMeta = [];
-    try {
-      const result = await env.DB.prepare("SELECT chunk_index,size FROM photo_upload_chunks WHERE upload_id=? ORDER BY chunk_index").bind(uploadId).all();
-      chunkMeta = result.results || [];
-    } catch (error) {
-      if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
-      throw error;
-    }
-    if (chunkMeta.length !== totalChunks) {
-      throw new HttpError(400, `Загружены не все части фотографии (${chunkMeta.length} из ${totalChunks})`, "PHOTO_UPLOAD_INCOMPLETE");
-    }
-    const bytes = new Uint8Array(Number(meta.size));
-    let offset = 0;
-    for (let position = 0; position < chunkMeta.length; position += 1) {
-      const info = chunkMeta[position];
-      const index = Number(info.chunk_index);
-      if (index !== position) throw new HttpError(400, "Нарушен порядок частей загрузки", "PHOTO_UPLOAD_ORDER");
-      const expectedBytes = photoUploadExpectedChunkBytes(meta, index);
-      let row;
-      try {
-        row = await env.DB.prepare("SELECT size,data FROM photo_upload_chunks WHERE upload_id=? AND chunk_index=?").bind(uploadId, index).first();
-      } catch (error) {
-        if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
-        throw error;
-      }
-      if (!row) throw new HttpError(400, `Загружены не все части фотографии (${position} из ${totalChunks})`, "PHOTO_UPLOAD_INCOMPLETE");
-      const chunk = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data || []);
-      if (Number(row.size) !== expectedBytes || Number(info.size) !== expectedBytes || chunk.length !== expectedBytes) {
-        throw new HttpError(400, "Размер части не совпал с ожидаемым", "PHOTO_CHUNK_SIZE_MISMATCH");
-      }
-      if (offset + chunk.length > bytes.length) throw new HttpError(400, "Размер фотографии не совпал с загруженным файлом", "PHOTO_SIZE_MISMATCH");
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    if (offset !== Number(meta.size)) throw new HttpError(400, "Размер фотографии не совпал с загруженным файлом", "PHOTO_SIZE_MISMATCH");
     const extension = String(meta.extension || photoExtension(String(meta.filename || "")));
-    saved = await savePhotoForMemory(env, user, pair, {
+    saved = await savePhotoFromUpload(env, user, pair, {
       entityType: String(meta.entity_type || "memory"),
       entityId: Number(meta.entity_id),
       filename: String(meta.filename),
@@ -2223,7 +2375,7 @@ async function photoUploadFinish(env, user, body, requestId) {
       extension,
       expectedSha256: meta.sha256 ? String(meta.sha256) : null,
       operationId: meta.operation_id ? String(meta.operation_id) : "",
-    }, bytes, requestId);
+    }, meta, uploadId, requestId);
   } catch (error) {
     await photoUploadReleaseClaim(env, uploadId).catch((releaseError) => console.error("photo upload claim release failed", releaseError));
     throw error;
@@ -2238,14 +2390,21 @@ async function photoUploadFinish(env, user, body, requestId) {
       .catch((markError) => console.error("photo upload completion mark failed", markError));
     throw error;
   }
+  let markedPhotoId;
+  let marksApplied = false;
   try {
     // В result_json не храним полный /api/state (сотни КБ на каждую загрузку
     // на 24 часа): при повторном finish состояние собирается заново из
     // result_photo_id в photoUploadCompletedResponse.
-    await photoUploadMarkCompleted(env, uploadId, saved.photoId, null);
+    markedPhotoId = await photoUploadMarkCompleted(env, uploadId, saved.photoId, null);
+    marksApplied = true;
     await env.DB.prepare("DELETE FROM photo_upload_chunks WHERE upload_id=?").bind(uploadId).run();
   } catch (error) {
     photoLogFailure(requestId, "photo_upload_cleanup_failed", error, { uploadId, size: Number(meta.size) });
+  }
+  if (marksApplied && Number(markedPhotoId || 0) !== Number(saved.photoId)) {
+    const actualRow = Number(markedPhotoId || 0) ? await photoRecord(env, Number(markedPhotoId)) : null;
+    responseBody.photo = actualRow ? photoInfoFromRow(actualRow) : null;
   }
   photoLog(requestId, "photo_upload_finished", { uploadId, photo_id: saved.photoId, size: Number(meta.size), replayed: Boolean(saved.replayed) });
   return json(responseBody);
@@ -2266,6 +2425,542 @@ async function photoUploadCancel(env, user, body, requestId) {
   await photoUploadRemove(env, uploadId);
   photoLog(requestId, "photo_upload_cancelled", { uploadId });
   return json({ ok: true });
+}
+
+const ATTACHMENT_KINDS = {
+  document: {
+    "application/pdf": { ext: ["pdf"], match: (b) => bytesText(b, 0, 5) === "%PDF-" },
+    "text/plain": { ext: ["txt"], match: (b) => attachmentPlainText(b) },
+    "text/csv": { ext: ["csv"], match: (b) => attachmentPlainText(b) },
+    "application/rtf": { ext: ["rtf"], match: (b) => bytesText(b, 0, 5) === "{\\rtf" },
+    "application/msword": { ext: ["doc"], match: (b) => bytesStartWith(b, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) },
+    "application/vnd.ms-excel": { ext: ["xls"], match: (b) => bytesStartWith(b, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) },
+    "application/vnd.ms-powerpoint": { ext: ["ppt"], match: (b) => bytesStartWith(b, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) },
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": { ext: ["docx"], match: (b) => bytesStartWith(b, [0x50, 0x4b, 0x03, 0x04]) },
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": { ext: ["xlsx"], match: (b) => bytesStartWith(b, [0x50, 0x4b, 0x03, 0x04]) },
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": { ext: ["pptx"], match: (b) => bytesStartWith(b, [0x50, 0x4b, 0x03, 0x04]) },
+  },
+  video: {
+    "video/mp4": { ext: ["mp4"], match: (b) => bytesText(b, 4, 4) === "ftyp" },
+    "video/webm": { ext: ["webm"], match: (b) => bytesStartWith(b, [0x1a, 0x45, 0xdf, 0xa3]) },
+  },
+};
+
+function attachmentPlainText(bytes) {
+  const limit = Math.min(bytes.length, 256);
+  for (let i = 0; i < limit; i += 1) {
+    const code = bytes[i];
+    if (code === 0) return false;
+  }
+  return true;
+}
+
+function detectAttachmentType(kind, bytes, extension) {
+  const rules = ATTACHMENT_KINDS[kind];
+  if (!rules) return null;
+  for (const [mime, rule] of Object.entries(rules)) {
+    if (!rule.ext.includes(extension)) continue;
+    if (rule.match(bytes)) return mime;
+  }
+  return null;
+}
+
+function attachmentInfoFromRow(row) {
+  return {
+    id: Number(row.id),
+    source: "attachment",
+    kind: row.kind,
+    filename: row.filename,
+    extension: row.extension,
+    mime_type: row.mime_type,
+    size: Number(row.size),
+    sha256: row.sha256,
+    memory_id: Number(row.memory_id),
+  };
+}
+
+async function attachmentUploadMeta(env, uploadId) {
+  return await env.DB.prepare("SELECT id,owner_id,pair_id,memory_id,kind,filename,extension,mime_type,size,chunk_size,total_chunks,sha256,operation_id,status,result_attachment_id,completed_at,expires_at FROM memory_attachment_uploads WHERE id=?").bind(uploadId).first();
+}
+
+async function attachmentTargetMemory(env, pair, memoryId) {
+  return await env.DB.prepare("SELECT id FROM memories WHERE id=? AND pair_id=?").bind(memoryId, pair.id).first();
+}
+
+async function attachmentUploadInit(env, user, body, requestId) {
+  const pair = await membership(env, user.tg_id);
+  if (!pair) throw new HttpError(400, "Вложения живут в пространстве пары — сначала добавьте партнёра", "NO_PAIR");
+  validateSchema(body, {
+    memory_id: { type: "number", required: true },
+    kind: { type: "string", required: true },
+    filename: { type: "string", required: true },
+    mime_type: { type: "string", required: true },
+    size: { type: "number", required: true },
+    sha256: { type: "string" },
+    operation_id: { type: "string" },
+  });
+  const memoryId = Number(body.memory_id);
+  if (!(await attachmentTargetMemory(env, pair, memoryId))) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+  const kind = String(body.kind);
+  const rules = ATTACHMENT_KINDS[kind];
+  if (!rules) throw new HttpError(415, "Этот тип вложения не поддерживается", "FILE_TYPE_NOT_ALLOWED");
+  const filename = photoFilename(body.filename);
+  const declaredMime = String(body.mime_type || "").toLowerCase();
+  const rule = rules[declaredMime];
+  if (!rule) throw new HttpError(415, "Этот формат файла нельзя прикрепить в это поле", "FILE_TYPE_NOT_ALLOWED");
+  const extension = photoExtension(filename);
+  if (!extension || !rule.ext.includes(extension)) throw new HttpError(400, "Расширение файла не соответствует типу", "FILE_CONTENT_MISMATCH");
+  const size = Number(body.size);
+  if (!Number.isSafeInteger(size) || size <= 0) throw new HttpError(400, "Файл пустой", "FILE_CORRUPTED");
+  const chunkSize = PHOTO_UPLOAD_CHUNK_SIZE;
+  const totalChunks = Math.ceil(photoUploadBase64Length(size) / chunkSize);
+  if (!Number.isSafeInteger(totalChunks) || totalChunks <= 0) throw new HttpError(400, "Размер файла слишком велик для чанковой загрузки", "FILE_UPLOAD_LIMIT_INFRASTRUCTURE");
+  const suppliedSha = body.sha256 ? String(body.sha256).toLowerCase() : null;
+  if (suppliedSha && !/^[a-f0-9]{64}$/.test(suppliedSha)) throw new HttpError(400, "Некорректная контрольная сумма файла", "FILE_CORRUPTED");
+  const operationId = body.operation_id ? String(body.operation_id).slice(0, 120) : null;
+  const uploadId = makePhotoUploadId();
+  const stamp = now();
+  await env.DB.prepare("INSERT INTO memory_attachment_uploads(id,owner_id,pair_id,memory_id,kind,filename,extension,mime_type,size,chunk_size,total_chunks,sha256,operation_id,status,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .bind(uploadId, user.tg_id, pair.id, memoryId, kind, filename, extension, declaredMime, size, chunkSize, totalChunks, suppliedSha, operationId, "pending", stamp, stamp + PHOTO_UPLOAD_TTL).run();
+  photoLog(requestId, "attachment_upload_init", { uploadId, kind, size });
+  return json({ upload_id: uploadId, chunk_size: chunkSize, total_chunks: totalChunks, kind });
+}
+
+async function attachmentUploadChunk(env, user, body, requestId) {
+  validateSchema(body, { upload_id: { type: "string", required: true }, index: { type: "number", required: true }, data_base64: { type: "string", required: true } });
+  const uploadId = String(body.upload_id);
+  const index = Number(body.index);
+  const meta = await attachmentUploadMeta(env, uploadId);
+  if (!meta || Number(meta.owner_id) !== Number(user.tg_id)) throw new HttpError(404, "Загрузка не найдена", "ATTACHMENT_NOT_FOUND");
+  if (!Number.isSafeInteger(index) || index < 0 || index >= Number(meta.total_chunks)) throw new HttpError(400, "Некорректный номер части загрузки", "INVALID_UPLOAD_CHUNK");
+  const expectedBase64Length = Math.max(0, Math.min(Number(meta.chunk_size), photoUploadBase64Length(Number(meta.size)) - index * Number(meta.chunk_size)));
+  if (String(body.data_base64).length !== expectedBase64Length) throw new HttpError(400, "Размер части не совпал с ожидаемым", "PHOTO_CHUNK_SIZE_MISMATCH");
+  const bytes = decodeBase64(body.data_base64);
+  const expectedBytes = photoUploadExpectedChunkBytes(meta, index);
+  if (bytes.length !== expectedBytes) throw new HttpError(400, "Размер части не совпал с ожидаемым", "PHOTO_CHUNK_SIZE_MISMATCH");
+  try {
+    await env.DB.prepare("INSERT OR IGNORE INTO memory_attachment_upload_chunks(upload_id,chunk_index,size,data) VALUES(?,?,?,?)").bind(uploadId, index, bytes.length, bytes).run();
+  } catch (error) {
+    if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+    throw error;
+  }
+  return json({ ok: true, index, size: bytes.length });
+}
+
+async function attachmentUploadFinish(env, user, body, requestId) {
+  validateSchema(body, { upload_id: { type: "string", required: true } });
+  const uploadId = String(body.upload_id);
+  const meta = await attachmentUploadMeta(env, uploadId);
+  if (!meta || Number(meta.owner_id) !== Number(user.tg_id)) throw new HttpError(404, "Загрузка не найдена", "ATTACHMENT_NOT_FOUND");
+  if (String(meta.status || "") === "completed" && Number(meta.result_attachment_id || 0)) {
+    const row = await env.DB.prepare("SELECT id,memory_id,kind,filename,extension,mime_type,size,sha256 FROM memory_attachments WHERE id=?").bind(Number(meta.result_attachment_id)).first();
+    return json({ attachment: row ? attachmentInfoFromRow(row) : null });
+  }
+  const totalChunks = Number(meta.total_chunks);
+  const totalSize = Number(meta.size);
+  const hasher = createSha256();
+  let head = new Uint8Array(0);
+  let received = 0;
+  for (let index = 0; index < totalChunks; index += 1) {
+    const row = await env.DB.prepare("SELECT size,data FROM memory_attachment_upload_chunks WHERE upload_id=? AND chunk_index=?").bind(uploadId, index).first();
+    if (!row) throw new HttpError(400, `Загружены не все части файла (${index} из ${totalChunks})`, "PHOTO_UPLOAD_INCOMPLETE");
+    const expectedBytes = photoUploadExpectedChunkBytes(meta, index);
+    const chunk = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data || []);
+    if (Number(row.size) !== expectedBytes || chunk.length !== expectedBytes) throw new HttpError(400, "Размер части не совпал с ожидаемым", "PHOTO_CHUNK_SIZE_MISMATCH");
+    hasher.update(chunk);
+    if (index === 0) head = chunk.slice(0, Math.min(chunk.length, 256));
+    received += chunk.length;
+  }
+  if (received !== totalSize) throw new HttpError(400, "Размер файла не совпал с загруженным", "PHOTO_SIZE_MISMATCH");
+  const detectedMime = detectAttachmentType(String(meta.kind), head, String(meta.extension));
+  if (!detectedMime) throw new HttpError(415, "Содержимое файла не соответствует заявленному типу", "FILE_CONTENT_MISMATCH");
+  const digest = hasher.digestHex();
+  if (meta.sha256 && String(meta.sha256).toLowerCase() !== digest) throw new HttpError(400, "Контрольная сумма файла не совпала", "FILE_CORRUPTED");
+  const pair = await membership(env, user.tg_id);
+  if (!pair || Number(pair.id) !== Number(meta.pair_id)) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+  let inserted;
+  try {
+    inserted = await env.DB.prepare("INSERT INTO memory_attachments(pair_id,owner_id,memory_id,kind,filename,extension,mime_type,size,sha256,data,operation_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")
+      .bind(pair.id, user.tg_id, Number(meta.memory_id), String(meta.kind), String(meta.filename), String(meta.extension), detectedMime, totalSize, digest, new Uint8Array(0), meta.operation_id || null, now()).first();
+  } catch (error) {
+    if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+    throw new HttpError(500, "Не удалось сохранить вложение", "ATTACHMENT_SAVE_FAILED");
+  }
+  const attachmentId = Number(inserted?.id || 0);
+  if (!attachmentId) throw new HttpError(500, "Не удалось сохранить вложение", "ATTACHMENT_SAVE_FAILED");
+  try {
+    for (let index = 0; index < totalChunks; index += 1) {
+      const row = await env.DB.prepare("SELECT data FROM memory_attachment_upload_chunks WHERE upload_id=? AND chunk_index=?").bind(uploadId, index).first();
+      const part = row?.data instanceof Uint8Array ? row.data : new Uint8Array(row?.data || []);
+      await env.DB.prepare("INSERT INTO memory_attachment_chunks(attachment_id,chunk_index,size,data) VALUES(?,?,?,?)").bind(attachmentId, index, part.length, part).run();
+    }
+    await env.DB.prepare("DELETE FROM memory_attachment_upload_chunks WHERE upload_id=?").bind(uploadId).run();
+    await env.DB.prepare("UPDATE memory_attachment_uploads SET status='completed',result_attachment_id=?,completed_at=? WHERE id=?").bind(attachmentId, now(), uploadId).run();
+  } catch (error) {
+    await env.DB.prepare("DELETE FROM memory_attachment_chunks WHERE attachment_id=?").bind(attachmentId).run().catch((cleanupError) => console.error("attachment cleanup failed", cleanupError));
+    await env.DB.prepare("DELETE FROM memory_attachments WHERE id=?").bind(attachmentId).run().catch((cleanupError) => console.error("attachment cleanup failed", cleanupError));
+    if (isMissingPhotoSchemaError(error)) throw photoSchemaPendingError();
+    throw new HttpError(500, "Не удалось сохранить вложение", "ATTACHMENT_SAVE_FAILED");
+  }
+  return json({ attachment: { id: attachmentId, source: "attachment", kind: String(meta.kind), filename: String(meta.filename), extension: String(meta.extension), mime_type: detectedMime, size: totalSize, sha256: digest, memory_id: Number(meta.memory_id) } });
+}
+
+async function attachmentUploadCancel(env, user, body) {
+  validateSchema(body, { upload_id: { type: "string", required: true } });
+  const uploadId = String(body.upload_id);
+  const meta = await attachmentUploadMeta(env, uploadId);
+  if (!meta || Number(meta.owner_id) !== Number(user.tg_id)) return json({ ok: true });
+  await env.DB.prepare("DELETE FROM memory_attachment_upload_chunks WHERE upload_id=?").bind(uploadId).run();
+  await env.DB.prepare("DELETE FROM memory_attachment_uploads WHERE id=?").bind(uploadId).run();
+  return json({ ok: true });
+}
+
+const SEARCH_ATTACHMENT_EXTENSIONS = new Set(["jpg","jpeg","png","webp","gif","heic","heif","pdf","txt","csv","rtf","doc","xls","ppt","docx","xlsx","pptx","mp4","webm"]);
+const SEARCH_ATTACHMENT_KINDS = new Set(["photo","document","video"]);
+
+function searchTextNormalize(value) {
+  return String(value || "").normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function searchDateValid(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function searchSnippet(body, query) {
+  const text = String(body || "").replace(/\s+/g, " ").trim();
+  if (!query) return text.slice(0, 160);
+  const norm = searchTextNormalize(text);
+  const pos = norm.indexOf(query);
+  const start = Math.max(0, (pos < 0 ? 0 : pos) - 50);
+  const slice = text.slice(start, start + 160);
+  return (start > 0 ? "…" : "") + slice + (start + 160 < text.length ? "…" : "");
+}
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function base64EncodeBytes(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i], b1 = i + 1 < bytes.length ? bytes[i + 1] : 0, b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += BASE64_ALPHABET[b0 >> 2] + BASE64_ALPHABET[((b0 & 3) << 4) | (b1 >> 4)];
+    out += i + 1 < bytes.length ? BASE64_ALPHABET[((b1 & 15) << 2) | (b2 >> 6)] : "=";
+    out += i + 2 < bytes.length ? BASE64_ALPHABET[b2 & 63] : "=";
+  }
+  return out;
+}
+function base64DecodeBytes(value) {
+  const input = String(value || "").replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/=]/g, "");
+  if (input.length % 4 !== 0) throw new Error("Invalid base64 length");
+  const out = [];
+  for (let i = 0; i < input.length; i += 4) {
+    const c0 = BASE64_ALPHABET.indexOf(input[i]);
+    const c1 = BASE64_ALPHABET.indexOf(input[i + 1]);
+    const c2 = input[i + 2] === "=" ? -1 : BASE64_ALPHABET.indexOf(input[i + 2]);
+    const c3 = input[i + 3] === "=" ? -1 : BASE64_ALPHABET.indexOf(input[i + 3]);
+    if (c0 < 0 || c1 < 0) throw new Error("Invalid base64");
+    out.push((c0 << 2) | (c1 >> 4));
+    if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >> 2));
+    if (c3 >= 0) out.push(((c2 & 3) << 6) | c3);
+  }
+  return new Uint8Array(out);
+}
+
+function encodeSearchCursor(payload) {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  return base64EncodeBytes(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeSearchCursor(value) {
+  if (!value) return null;
+  try {
+    const bytes = base64DecodeBytes(String(value));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch { return null; }
+}
+
+function searchGlobPattern(query) {
+  let out = "";
+  for (const ch of String(query || "")) {
+    const lower = ch.toLowerCase();
+    const upper = ch.toUpperCase();
+    if (lower !== upper) out += "[" + [lower, upper].filter((v, i, a) => v.length === 1 && a.indexOf(v) === i).join("") + "]";
+    else if ("*?[]".includes(ch)) out += "[" + ch + "]";
+    else out += ch;
+  }
+  return out;
+}
+
+function searchSqlEscapeLike(value) {
+  return String(value || "").replace(/[\\%_]/g, "\\$&");
+}
+
+async function searchMemories(env, user, params) {
+  const pair = await membership(env, user.tg_id);
+  if (!pair) return { items: [], next_cursor: null, has_more: false };
+  const q = searchTextNormalize(params.get("q") || "");
+  const titleOnly = params.get("scope") === "title" || params.get("title_only") === "1";
+  const from = String(params.get("from") || "").trim();
+  const to = String(params.get("to") || "").trim();
+  if (from && !searchDateValid(from)) throw new HttpError(400, "Неверная дата начала", "INVALID_SEARCH_DATE");
+  if (to && !searchDateValid(to)) throw new HttpError(400, "Неверная дата конца", "INVALID_SEARCH_DATE");
+  if (from && to && from > to) throw new HttpError(400, "Дата начала позже даты конца", "INVALID_SEARCH_RANGE");
+  const tagIdsRaw = String(params.get("tags") || "").split(",").map((v) => Number(v.trim())).filter((v) => Number.isInteger(v) && v > 0);
+  if (tagIdsRaw.length > 20) throw new HttpError(400, "Слишком много тегов в фильтре", "TOO_MANY_TAGS");
+  const requestedTags = [...new Set(tagIdsRaw)];
+  if (requestedTags.length) {
+    const rows = (await env.DB.prepare(`SELECT id FROM tags WHERE pair_id=? AND id IN (${requestedTags.map(() => "?").join(",")})`).bind(pair.id, ...requestedTags).all()).results || [];
+    if (rows.length !== requestedTags.length) throw new HttpError(400, "Тег не найден", "INVALID_TAG_FILTER");
+  }
+  const extsRaw = String(params.get("ext") || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+  const exts = [];
+  for (const ext of extsRaw) {
+    if (!SEARCH_ATTACHMENT_EXTENSIONS.has(ext)) throw new HttpError(400, "Неподдерживаемое расширение", "INVALID_EXTENSION_FILTER");
+    if (!exts.includes(ext)) exts.push(ext);
+  }
+  const kindsRaw = String(params.get("kind") || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+  const kinds = [];
+  for (const kind of kindsRaw) {
+    if (!SEARCH_ATTACHMENT_KINDS.has(kind)) throw new HttpError(400, "Неподдерживаемый вид вложения", "INVALID_KIND_FILTER");
+    if (!kinds.includes(kind)) kinds.push(kind);
+  }
+  const hasAttachments = String(params.get("has_attachments") || "").toLowerCase();
+  if (hasAttachments && !["with", "without"].includes(hasAttachments)) throw new HttpError(400, "Неверный фильтр вложений", "INVALID_ATTACHMENT_FILTER");
+  const sort = params.get("sort") === "title" ? "title" : "date";
+  const dir = params.get("dir") === "asc" ? "asc" : "desc";
+  const cursor = decodeSearchCursor(params.get("cursor"));
+  if (params.get("cursor") && !cursor) throw new HttpError(400, "Некорректный курсор поиска", "INVALID_CURSOR");
+  if (cursor && (cursor.sort !== sort || cursor.dir !== dir || cursor.kind !== "diary-search-v1")) throw new HttpError(400, "Курсор не соответствует сортировке", "INVALID_CURSOR");
+
+  const where = ["m.pair_id=?"];
+  const binds = [pair.id];
+  if (from) { where.push("m.day>=?"); binds.push(from); }
+  if (to) { where.push("m.day<=?"); binds.push(to); }
+  if (requestedTags.length) {
+    where.push(`EXISTS (SELECT 1 FROM memory_tags mt WHERE mt.memory_id=m.id AND mt.pair_id=? AND mt.tag_id IN (${requestedTags.map(() => "?").join(",")}))`);
+    binds.push(pair.id, ...requestedTags);
+  }
+  if (exts.length) {
+    const extPh = exts.map(() => "?").join(",");
+    where.push(`(EXISTS (SELECT 1 FROM photos p WHERE p.entity_type='memory' AND p.entity_id=m.id AND p.pair_id=? AND LOWER(p.extension) IN (${extPh})) OR EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id AND a.pair_id=? AND LOWER(a.extension) IN (${extPh})))`);
+    binds.push(pair.id, ...exts, pair.id, ...exts);
+  }
+  if (kinds.length) {
+    const kindConditions = [];
+    if (kinds.includes("photo")) kindConditions.push("EXISTS (SELECT 1 FROM photos p WHERE p.entity_type='memory' AND p.entity_id=m.id AND p.pair_id=?)");
+    if (kinds.includes("document")) kindConditions.push("EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id AND a.pair_id=? AND a.kind='document')");
+    if (kinds.includes("video")) kindConditions.push("EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id AND a.pair_id=? AND a.kind='video')");
+    where.push("(" + kindConditions.join(" OR ") + ")");
+    for (let i = 0; i < kindConditions.length; i += 1) binds.push(pair.id);
+  }
+  if (hasAttachments === "with") where.push("(EXISTS (SELECT 1 FROM photos p WHERE p.entity_type='memory' AND p.entity_id=m.id) OR EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id))");
+  if (hasAttachments === "without") where.push("(NOT EXISTS (SELECT 1 FROM photos p WHERE p.entity_type='memory' AND p.entity_id=m.id) AND NOT EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id))");
+  if (q) {
+    const glob = searchGlobPattern(q);
+    if (titleOnly) {
+      where.push("COALESCE(m.title,'') GLOB ?");
+      binds.push(glob);
+    } else {
+      where.push("(COALESCE(m.title,'') GLOB ? OR COALESCE(m.body,'') GLOB ? OR EXISTS (SELECT 1 FROM photos p WHERE p.entity_type='memory' AND p.entity_id=m.id AND p.filename GLOB ?) OR EXISTS (SELECT 1 FROM memory_attachments a WHERE a.memory_id=m.id AND a.filename GLOB ?))");
+      binds.push(glob, glob, glob, glob);
+    }
+    where.push("(" + conditions.join(" OR ") + ")");
+  }
+  const sortExpr = sort === "title" ? "COALESCE(m.title,'')" : "m.day";
+  const op = dir === "asc" ? ">" : "<";
+  if (cursor) {
+    const key = String(cursor.key ?? "");
+    const id = Number(cursor.id || 0);
+    where.push(`(${sortExpr} COLLATE NOCASE ${op} ? COLLATE NOCASE OR (${sortExpr} COLLATE NOCASE = ? COLLATE NOCASE AND m.id ${op} ?))`);
+    binds.push(key, key, id);
+  }
+  const limit = Math.max(1, Math.min(50, Number(params.get("limit")) || 20));
+  const baseSql = `SELECT m.id,m.author_id,m.title,m.body,m.photo_id,m.day,m.created_at,u.display_name FROM memories m LEFT JOIN users u ON u.tg_id=m.author_id WHERE ${where.join(" AND ")}`;
+  const sql = dir === "asc"
+    ? `${baseSql} ORDER BY ${sortExpr} COLLATE NOCASE ASC, m.id ASC ${"LIMIT"} ?`
+    : `${baseSql} ORDER BY ${sortExpr} COLLATE NOCASE DESC, m.id DESC LIMIT ?`;
+  const page = (await env.DB.prepare(sql).bind(...binds, limit + 1).all()).results || [];
+  const hasMore = page.length > limit;
+  const itemsRows = page.slice(0, limit);
+  const ids = itemsRows.map((row) => Number(row.id));
+  const attachmentsByMemory = new Map();
+  if (ids.length) {
+    for (let start = 0; start < ids.length; start += 90) {
+      const chunk = ids.slice(start, start + 90);
+      const placeholders = chunk.map(() => "?").join(",");
+      const photos = (await env.DB.prepare(`SELECT id,entity_id,filename,extension,mime_type,size,sha256 FROM photos WHERE entity_type='memory' AND entity_id IN (${placeholders}) ORDER BY id ASC`).bind(...chunk).all()).results || [];
+      for (const photo of photos) {
+        const key = Number(photo.entity_id);
+        const list = attachmentsByMemory.get(key) || [];
+        list.push({ id: Number(photo.id), source: "photo", kind: "photo", filename: photo.filename, extension: String(photo.extension || "").toLowerCase(), mime_type: photo.mime_type, size: Number(photo.size), sha256: photo.sha256, memory_id: key });
+        attachmentsByMemory.set(key, list);
+      }
+      const docs = (await env.DB.prepare(`SELECT id,memory_id,kind,filename,extension,mime_type,size,sha256 FROM memory_attachments WHERE memory_id IN (${placeholders}) ORDER BY id ASC`).bind(...chunk).all()).results || [];
+      for (const doc of docs) {
+        const key = Number(doc.memory_id);
+        const list = attachmentsByMemory.get(key) || [];
+        list.push({ id: Number(doc.id), source: "attachment", kind: doc.kind, filename: doc.filename, extension: String(doc.extension || "").toLowerCase(), mime_type: doc.mime_type, size: Number(doc.size), sha256: doc.sha256, memory_id: key });
+        attachmentsByMemory.set(key, list);
+      }
+    }
+  }
+  if (itemsRows.length && typeof attachEntityTags === "function") await attachEntityTags(env, pair.id, "memories", itemsRows);
+  const attachFilterActive = exts.length > 0 || kinds.length > 0;
+  const last = itemsRows[itemsRows.length - 1];
+  const nextCursor = hasMore && last ? encodeSearchCursor({ kind: "diary-search-v1", sort, dir, key: sort === "title" ? String(last.title || "") : String(last.day || ""), id: Number(last.id) }) : null;
+  const items = itemsRows.map((row) => {
+    const allAttachments = attachmentsByMemory.get(Number(row.id)) || [];
+    const attachments = attachFilterActive
+      ? allAttachments.filter((item) => (!exts.length || exts.includes(item.extension)) && (!kinds.length || kinds.includes(item.kind)))
+      : allAttachments;
+    return {
+      id: Number(row.id), title: row.title || "", body: row.body || "", day: row.day,
+      created_at: Number(row.created_at), author_id: Number(row.author_id), display_name: row.display_name || null,
+      photo_id: Number(row.photo_id) || null, snippet: searchSnippet(row.body, q),
+      tags: Array.isArray(row.tags) ? row.tags : [], attachments,
+      matched_extensions: [...new Set(attachments.map((item) => item.extension))],
+      matched_kinds: [...new Set(attachments.map((item) => item.kind))]
+    };
+  });
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function memoryAttachmentsManifest(env, user, memoryId, cursor, limit) {
+  const pair = await membership(env, user.tg_id);
+  if (!pair || !(await attachmentTargetMemory(env, pair, memoryId))) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+  const pageLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const photoTotal = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?").bind(memoryId).first())?.n || 0);
+  const attachmentTotal = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM memory_attachments WHERE memory_id=?").bind(memoryId).first())?.n || 0);
+  const parts = String(cursor || "").split(":");
+  const cursorType = parts[0] === "attachment" ? "attachment" : "photo";
+  const cursorId = Number(parts[1] || 0) || 0;
+  const items = [];
+  if (cursorType === "photo") {
+    const photoRows = (await env.DB.prepare("SELECT id,filename,extension,mime_type,size,sha256 FROM photos WHERE entity_type='memory' AND entity_id=? AND id>? ORDER BY id ASC, id DESC LIMIT ?").bind(memoryId, cursorId, pageLimit).all()).results || [];
+    for (const row of photoRows) items.push({ ...photoInfoFromRow(row), source: "photo", kind: "photo", memory_id: memoryId });
+    if (photoRows.length >= pageLimit) {
+      const lastPhoto = Number(photoRows[photoRows.length - 1].id);
+      const morePhotos = await env.DB.prepare("SELECT id FROM photos WHERE entity_type='memory' AND entity_id=? AND id>? ORDER BY id ASC, id DESC LIMIT 1").bind(memoryId, lastPhoto).first();
+      return json({ items, total: photoTotal + attachmentTotal, next_cursor: morePhotos ? `photo:${lastPhoto}` : null });
+    }
+  }
+  const afterAttachmentId = cursorType === "attachment" ? cursorId : 0;
+  const remaining = pageLimit - items.length;
+  const attachmentRows = remaining > 0 ? ((await env.DB.prepare("SELECT id,memory_id,kind,filename,extension,mime_type,size,sha256 FROM memory_attachments WHERE memory_id=? AND id>? ORDER BY id ASC, id DESC LIMIT ?").bind(memoryId, afterAttachmentId, remaining).all()).results || []) : [];
+  for (const row of attachmentRows) items.push(attachmentInfoFromRow(row));
+  let nextCursor = null;
+  if (attachmentRows.length >= remaining && attachmentRows.length > 0) {
+    const lastAttachment = Number(attachmentRows[attachmentRows.length - 1].id);
+    const moreAttachments = await env.DB.prepare("SELECT id FROM memory_attachments WHERE memory_id=? AND id>? ORDER BY id ASC, id DESC LIMIT 1").bind(memoryId, lastAttachment).first();
+    if (moreAttachments) nextCursor = `attachment:${lastAttachment}`;
+  }
+  return json({ items, total: photoTotal + attachmentTotal, next_cursor: nextCursor });
+}
+
+async function attachmentRead(env, user, attachmentId, offset, length) {
+  const pair = await membership(env, user.tg_id);
+  const row = await env.DB.prepare("SELECT id,pair_id,memory_id,kind,filename,extension,mime_type,size,sha256,data FROM memory_attachments WHERE id=?").bind(attachmentId).first();
+  if (!pair || !row || Number(row.pair_id) !== Number(pair.id)) throw new HttpError(404, "Вложение не найдено", "ATTACHMENT_NOT_FOUND");
+  if (offset === null) return { meta: attachmentInfoFromRow(row) };
+  const total = Number(row.size);
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 || length > PHOTO_DOWNLOAD_CHUNK_BYTES || offset >= total) {
+    throw new HttpError(400, "Некорректный диапазон части файла", "PHOTO_RANGE_INVALID");
+  }
+  const end = Math.min(total, offset + length);
+  const out = new Uint8Array(end - offset);
+  let outPos = 0;
+  const chunks = (await env.DB.prepare("SELECT chunk_index,size,data FROM memory_attachment_chunks WHERE attachment_id=? ORDER BY chunk_index").bind(attachmentId).all()).results || [];
+  let position = 0;
+  for (const chunk of chunks) {
+    const data = chunk.data instanceof Uint8Array ? chunk.data : new Uint8Array(chunk.data || []);
+    const chunkStart = position;
+    const chunkEnd = position + data.length;
+    position = chunkEnd;
+    if (chunkEnd <= offset || chunkStart >= end) continue;
+    const from = Math.max(offset, chunkStart) - chunkStart;
+    const take = Math.min(end, chunkEnd) - Math.max(offset, chunkStart);
+    out.set(data.subarray(from, from + take), outPos);
+    outPos += take;
+  }
+  if (position !== total || outPos !== out.length) throw new HttpError(500, "Вложение повреждено", "PHOTO_STORAGE_CORRUPTED");
+  return { data: out };
+}
+
+const TAG_MAX_LENGTH = 40;
+const TAG_MAX_COUNT = 30;
+const TAG_LINK_TABLES = {
+  tasks: { table: "task_tags", column: "task_id" },
+  dates: { table: "date_tags", column: "date_id" },
+  memories: { table: "memory_tags", column: "memory_id" },
+};
+
+function normalizeTagList(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new HttpError(400, "Теги должны быть списком строк", "INVALID_TAGS");
+  const seen = new Map();
+  for (const raw of value) {
+    if (typeof raw !== "string") throw new HttpError(400, "Теги должны быть строками", "INVALID_TAGS");
+    const label = raw.normalize("NFC").replace(/[\u0000-\u001f\u007f]/g, " ").trim().replace(/\s+/g, " ");
+    if (!label) continue;
+    if (label.length > TAG_MAX_LENGTH) throw new HttpError(400, "Слишком длинный тег", "TAG_TOO_LONG");
+    const norm = label.toLowerCase();
+    if (!seen.has(norm)) seen.set(norm, label);
+  }
+  if (seen.size > TAG_MAX_COUNT) throw new HttpError(400, "Слишком много тегов", "TOO_MANY_TAGS");
+  return [...seen.entries()].map(([norm, label]) => ({ label, norm }));
+}
+
+async function saveEntityTags(env, pairId, userId, entityType, entityId, value) {
+  const parsed = normalizeTagList(value);
+  if (parsed === undefined) return;
+  const link = TAG_LINK_TABLES[entityType];
+  if (!link || !Number(entityId)) return;
+  try {
+  await env.DB.prepare(`DELETE FROM ${link.table} WHERE ${link.column}=? AND pair_id=?`).bind(entityId, pairId).run();
+  for (const tag of parsed) {
+    await env.DB.prepare("INSERT OR IGNORE INTO tags(pair_id,label,label_norm,created_by,created_at) VALUES(?,?,?,?,?)")
+      .bind(pairId, tag.label, tag.norm, userId, now()).run();
+    const row = await env.DB.prepare("SELECT id FROM tags WHERE pair_id=? AND label_norm=?").bind(pairId, tag.norm).first();
+    if (!row) continue;
+    await env.DB.prepare(`INSERT OR IGNORE INTO ${link.table}(${link.column},tag_id,pair_id) VALUES(?,?,?)`).bind(entityId, row.id, pairId).run();
+  }
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message || error))) throw error;
+  }
+}
+
+async function attachEntityTags(env, pairId, entityType, rows) {
+  const link = TAG_LINK_TABLES[entityType];
+  if (!link || !rows?.length) return;
+  try {
+    const ids = rows.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
+    const byEntity = new Map();
+    for (let start = 0; start < ids.length; start += 90) {
+      const chunk = ids.slice(start, start + 90);
+      const result = await env.DB.prepare(`SELECT l.${link.column} AS entity_id,t.label FROM ${link.table} l JOIN tags t ON t.id=l.tag_id WHERE l.pair_id=? AND l.${link.column} IN (${chunk.map(() => "?").join(",")}) ORDER BY t.id ASC`)
+        .bind(pairId, ...chunk).all();
+      for (const row of result.results || []) {
+        const key = Number(row.entity_id);
+        const list = byEntity.get(key) || [];
+        list.push(String(row.label));
+        byEntity.set(key, list);
+      }
+    }
+    for (const row of rows) row.tags = byEntity.get(Number(row.id)) || [];
+  } catch (error) {
+    if (!isMissingPhotoSchemaError(error) && !/no such table/i.test(String(error?.message || error))) throw error;
+    for (const row of rows) row.tags = [];
+  }
+}
+
+async function listVisibleTags(env, user, pair) {
+  const result = await env.DB.prepare(`SELECT DISTINCT t.id, t.label FROM tags t WHERE t.pair_id=? AND (
+      EXISTS (SELECT 1 FROM task_tags l JOIN tasks e ON e.id=l.task_id WHERE l.tag_id=t.id AND (e.is_private=0 OR e.created_by=?))
+      OR EXISTS (SELECT 1 FROM date_tags l JOIN dates e ON e.id=l.date_id WHERE l.tag_id=t.id AND (e.is_private=0 OR e.created_by=?))
+      OR EXISTS (SELECT 1 FROM memory_tags l JOIN memories e ON e.id=l.memory_id WHERE l.tag_id=t.id)
+    ) ORDER BY t.label COLLATE NOCASE ASC, t.id DESC LIMIT 200`).bind(pair.id, user.tg_id, user.tg_id).all();
+  return (result.results || []).map((row) => ({ id: Number(row.id), label: String(row.label) }));
 }
 
 async function state(env, userId) {
@@ -2397,9 +3092,17 @@ async function state(env, userId) {
     try {
       const ids = memories.results.map((row) => Number(row.id)).filter((id) => Number.isInteger(id) && id > 0);
       const byMemory = new Map();
+      const photoCounts = new Map();
+      const attachmentCounts = new Map();
       for (let start = 0; start < ids.length; start += 90) {
         const chunk = ids.slice(start, start + 90);
-        const result = await env.DB.prepare(`SELECT id,entity_id FROM photos WHERE entity_type='memory' AND entity_id IN (${chunk.map(() => "?").join(",")}) ORDER BY created_at ASC, id ASC`)
+        const placeholders = chunk.map(() => "?").join(",");
+        // P1.2: state отдаёт только первые 5 превью на воспоминание и общее
+        // число вложений; полный список — через cursor-манифест.
+        const result = await env.DB.prepare(`SELECT id,entity_id FROM (
+            SELECT id,entity_id,ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY created_at ASC, id ASC) AS rn
+            FROM photos WHERE entity_type='memory' AND entity_id IN (${placeholders})
+          ) WHERE rn <= 5 ORDER BY entity_id ASC, id ASC, id DESC`)
           .bind(...chunk).all();
         for (const photo of result.results || []) {
           const key = Number(photo.entity_id);
@@ -2407,9 +3110,22 @@ async function state(env, userId) {
           list.push(Number(photo.id));
           byMemory.set(key, list);
         }
+        const counts = await env.DB.prepare(`SELECT entity_id,COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id IN (${placeholders}) GROUP BY entity_id`)
+          .bind(...chunk).all();
+        for (const row of counts.results || []) photoCounts.set(Number(row.entity_id), Number(row.n) || 0);
+        try {
+          const attachmentCountsResult = await env.DB.prepare(`SELECT memory_id,COUNT(*) AS n FROM memory_attachments WHERE memory_id IN (${placeholders}) GROUP BY memory_id`)
+            .bind(...chunk).all();
+          for (const row of attachmentCountsResult.results || []) attachmentCounts.set(Number(row.memory_id), Number(row.n) || 0);
+        } catch (error) {
+          if (!isMissingPhotoSchemaError(error)) throw error;
+        }
       }
       for (const row of memories.results) {
         const list = byMemory.get(Number(row.id)) || [];
+        row.photo_count = photoCounts.get(Number(row.id)) || list.length;
+        row.attachment_count = attachmentCounts.get(Number(row.id)) || 0;
+        row.attachment_total = row.photo_count + row.attachment_count;
         if (list.length) row.photo_ids = list;
         else if (Number(row.photo_id) > 0) console.warn("memory photo list missing for legacy photo_id", { memory_id: Number(row.id), photo_id: Number(row.photo_id) });
         if (row.photo_ids.length && !row.photo_ids.includes(Number(row.photo_id))) row.photo_id = row.photo_ids[0];
@@ -2440,6 +3156,11 @@ async function state(env, userId) {
   } else if (partnerId && partnerUser?.gender === "female") {
     const share = await env.DB.prepare("SELECT share_enabled, share_level FROM cycle_profiles WHERE tg_id=?").bind(partnerId).first();
     if (share && Number(share.share_enabled) === 1) cycleFlag = { shared: true, level: share.share_level || "phases" };
+  }
+  if (typeof attachEntityTags === "function") {
+    await attachEntityTags(env, pair.id, "tasks", tasks.results || []);
+    await attachEntityTags(env, pair.id, "dates", dates.results || []);
+    await attachEntityTags(env, pair.id, "memories", memories.results || []);
   }
   return {
     user: publicUser(user, pair.timezone),
@@ -2581,8 +3302,11 @@ async function archivePage(env, pair, type, page, user = null) {
       : sortByTaskDeadline(all.results || [], pair.timezone);
     const start = STATE_ACTIVE_LIMIT + page * ARCHIVE_PAGE_SIZE;
     const shown = Math.min(ordered.length, start + ARCHIVE_PAGE_SIZE);
+    const orderedItems = ordered.slice(start, shown);
+    const tagType = type === "tasks" || type === "done_tasks" ? "tasks" : type === "dates" || type === "birthdays" ? "dates" : type === "memories" ? "memories" : null;
+    if (tagType && typeof attachEntityTags === "function") await attachEntityTags(env, pair.id, tagType, orderedItems);
     return {
-      items: ordered.slice(start, shown),
+      items: orderedItems,
       hasMore: ordered.length > start + ARCHIVE_PAGE_SIZE,
       page,
       // Сколько записей ещё не показано после этой страницы — клиент
@@ -2640,6 +3364,10 @@ async function archivePage(env, pair, type, page, user = null) {
       if (!isMissingPhotoSchemaError(error)) throw error;
       console.warn("photo attachment unavailable: legacy schema fallback", String(error?.message || error));
     }
+  }
+  {
+    const tagType = type === "tasks" || type === "done_tasks" ? "tasks" : type === "dates" || type === "birthdays" ? "dates" : type === "memories" ? "memories" : null;
+    if (tagType && typeof attachEntityTags === "function") await attachEntityTags(env, pair.id, tagType, items);
   }
   // Личные имена авторов — как в state(): партнёру его override на записи
   // второго участника, автору его custom_name на собственные. Партнёр пары —
@@ -2848,6 +3576,14 @@ async function itemRoute(env, pair, user, method, pathname, body) {
     }
     const result = await env.DB.prepare(`DELETE FROM ${table} WHERE id=? AND pair_id=?`).bind(id, pair.id).run();
     if (!result.meta.changes) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+    const tagLinkTable = type === "tasks" ? "task_tags" : type === "dates" ? "date_tags" : type === "memories" ? "memory_tags" : null;
+    if (tagLinkTable) {
+      try {
+        await env.DB.prepare(`DELETE FROM ${tagLinkTable} WHERE pair_id=? AND ${type === "tasks" ? "task_id" : type === "dates" ? "date_id" : "memory_id"}=?`).bind(pair.id, id).run();
+      } catch (error) {
+        if (!/no such table/i.test(String(error?.message || error))) throw error;
+      }
+    }
     // Выпавшая в рандоме карточка удалённого элемента снимается у обоих.
     if (type === "places") {
       await env.DB.prepare("UPDATE pairs SET place_pick_id=NULL WHERE id=? AND place_pick_id=?").bind(pair.id, id).run();
@@ -3157,11 +3893,13 @@ async function itemRoute(env, pair, user, method, pathname, body) {
         : type === "savings" ? savingRow
         : await env.DB.prepare(`SELECT id FROM ${table} WHERE id=? AND pair_id=?`).bind(id, pair.id).first();
       if (!exists) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+      if (typeof saveEntityTags === "function" && ["tasks", "dates", "memories"].includes(type) && body.tags !== undefined) await saveEntityTags(env, pair.id, user.tg_id, type, id, body.tags);
       return true;
     }
     const result = await env.DB.prepare(`UPDATE ${table} SET ${fields.join(",")} WHERE id=? AND pair_id=?`)
       .bind(...values, id, pair.id).run();
     if (!result.meta.changes) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+    if (typeof saveEntityTags === "function" && ["tasks", "dates", "memories"].includes(type) && body.tags !== undefined) await saveEntityTags(env, pair.id, user.tg_id, type, id, body.tags);
     return true;
   }
   // POST-действия над записью. Обработчик возвращает либо true (ветка
@@ -3251,7 +3989,9 @@ async function itemRoute(env, pair, user, method, pathname, body) {
             } else {
               await env.DB.prepare("DELETE FROM movie_ratings WHERE movie_id=? AND tg_id=?").bind(id, user.tg_id).run();
             }
-          } catch {}
+          } catch (rollbackError) {
+            console.error("[metric] rollback_failed", JSON.stringify({ op: "movie_watched_rating", id, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+          }
           throw error;
         }
         // Просмотренный фильм выбывает из рандома — «Вам выпало» снимается
@@ -3305,7 +4045,9 @@ async function itemRoute(env, pair, user, method, pathname, body) {
             await env.DB.prepare("INSERT OR REPLACE INTO movie_ratings(movie_id,tg_id,rating,created_at,updated_at) VALUES(?,?,?,?,?)")
               .bind(id, r.tg_id, r.rating, r.created_at, r.updated_at).run();
           }
-        } catch {}
+        } catch (rollbackError) {
+          console.error("[metric] rollback_failed", JSON.stringify({ op: "movie_unwatched_ratings", id, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+        }
         throw error;
       }
       return true;
@@ -3389,7 +4131,9 @@ function ownerIds(env) {
 }
 
 
-const MAX_PHOTO_BYTES = 16 * 1024 * 1024;
+// Продуктовых квот на количество и размер вложений нет: хранение ограничено
+// только фактическими возможностями платформы. Чанковые константы ниже —
+// транспорт и раскладка BLOB в SQLite, а не лимит файла.
 // SDK SQLite rejects a single bound value above 1 MiB. Small photos remain in
 // photos.data; larger originals are split into binary rows in photo_data_chunks.
 const PHOTO_INLINE_MAX_BYTES = 512 * 1024;
@@ -3398,7 +4142,8 @@ const PHOTO_STORAGE_CHUNK_BYTES = 512 * 1024;
 // file's SHA-256. 512 KiB keeps each JSON response well below the bridge limit
 // while reducing round-trips fourfold.
 const PHOTO_DOWNLOAD_CHUNK_BYTES = 512 * 1024;
-const MEMORY_PHOTO_LIMIT = 5;
+// Единый allowlist форматов для фото-полей (kind=photo). Сервер — источник
+// истины: проверяются MIME, расширение и сигнатура содержимого.
 const PHOTO_TYPES = {
   "image/jpeg": { ext: ["jpg", "jpeg"], canonical: "jpg" },
   "image/png": { ext: ["png"], canonical: "png" },
@@ -3455,6 +4200,75 @@ function bytesToBase64(bytes) {
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+// P1.1: потоковый SHA-256 для finish без сборки всего файла в памяти.
+function createSha256() {
+  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const w = new Uint32Array(64);
+  const block = new Uint8Array(64);
+  let blockLen = 0;
+  let total = 0;
+  const rotr = (value, shift) => (value >>> shift) | (value << (32 - shift));
+  const process = (data, offset) => {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = ((data[offset + i * 4] << 24) | (data[offset + i * 4 + 1] << 16) | (data[offset + i * 4 + 2] << 8) | data[offset + i * 4 + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (s0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  };
+  return {
+    update(input) {
+      const data = input instanceof Uint8Array ? input : new Uint8Array(input || []);
+      total += data.length;
+      let offset = 0;
+      if (blockLen) {
+        const take = Math.min(64 - blockLen, data.length);
+        block.set(data.subarray(0, take), blockLen);
+        blockLen += take;
+        offset += take;
+        if (blockLen === 64) { process(block, 0); blockLen = 0; }
+      }
+      while (offset + 64 <= data.length) { process(data, offset); offset += 64; }
+      if (offset < data.length) { block.set(data.subarray(offset), 0); blockLen = data.length - offset; }
+    },
+    digestHex() {
+      const pad = new Uint8Array(blockLen < 56 ? 64 : 128);
+      pad.set(block.subarray(0, blockLen), 0);
+      pad[blockLen] = 0x80;
+      const view = new DataView(pad.buffer);
+      view.setUint32(pad.length - 8, Math.floor(total / 0x20000000) >>> 0);
+      view.setUint32(pad.length - 4, (total * 8) >>> 0);
+      for (let offset = 0; offset < pad.length; offset += 64) process(pad, offset);
+      return [...h].map((part) => part.toString(16).padStart(8, "0")).join("");
+    },
+  };
 }
 
 function photoFilename(value) {
@@ -3601,7 +4415,12 @@ async function api(request, env, url, ctx = null) {
   if (ownerIdList.length && !isBotOwner && !knownUser) {
     throw new HttpError(403, "Это приватный бот: доступ по приглашению. Откройте ссылку-приглашение от владельца.", "PRIVATE_BOT");
   }
-  await rateLimit(env, `u:${tgUser.id}`, 240, 60);
+  // Чанки фото/вложений — многократные запросы одного действия: отдельный
+  // bucket с более мягким окном, чтобы большая загрузка не выбивала общий
+  // лимит и не получала 429 на последних частях.
+  const bulkUploadPath = /^\/api\/(?:photos|attachments)\/upload\//.test(url.pathname);
+  if (bulkUploadPath) await rateLimit(env, `photo:${tgUser.id}`, 1200, 60);
+  else await rateLimit(env, `u:${tgUser.id}`, 240, 60);
   const user = await ensureUser(env, tgUser, timezone);
 
   if (["POST", "PATCH", "DELETE"].includes(request.method)) {
@@ -3610,6 +4429,15 @@ async function api(request, env, url, ctx = null) {
     if (maintenance?.value === "1") {
       throw new HttpError(503, "Идёт обновление правил базы данных. Попробуйте через минуту.", "TRIGGER_MAINTENANCE");
     }
+  }
+  if (request.method === "GET" && url.pathname === "/api/tags" && typeof listVisibleTags === "function") {
+    const pair = await membership(env, user.tg_id);
+    if (!pair) return json({ tags: [] });
+    return json({ tags: typeof listVisibleTags === "function" ? await listVisibleTags(env, user, pair) : [] });
+  }
+  if (request.method === "GET" && url.pathname === "/api/search" && typeof searchMemories === "function") {
+    await rateLimit(env, `search:${user.tg_id}`, 60, 60);
+    return json(await searchMemories(env, user, url.searchParams));
   }
   if (request.method === "GET" && url.pathname === "/api/state") {
     const t0 = Date.now();
@@ -3809,6 +4637,46 @@ async function api(request, env, url, ctx = null) {
     photoLog(requestId, "state_completed", { photo_id: saved.photoId });
     return json({ ...stateResult, photo: saved.photo });
   }
+  const memoryAttachmentsMatch = url.pathname.match(/^\/api\/memories\/(\d+)\/attachments$/);
+  if (memoryAttachmentsMatch && request.method === "GET") {
+    return await memoryAttachmentsManifest(env, user, Number(memoryAttachmentsMatch[1]), url.searchParams.get("cursor"), url.searchParams.get("limit"));
+  }
+  if (request.method === "POST" && url.pathname === "/api/attachments/upload/init") {
+    return await attachmentUploadInit(env, user, body, photoRequestIdFor(request));
+  }
+  if (request.method === "POST" && url.pathname === "/api/attachments/upload/chunk") {
+    return await attachmentUploadChunk(env, user, body, photoRequestIdFor(request));
+  }
+  if (request.method === "POST" && url.pathname === "/api/attachments/upload/finish") {
+    return await attachmentUploadFinish(env, user, body, photoRequestIdFor(request));
+  }
+  if (request.method === "POST" && url.pathname === "/api/attachments/upload/cancel") {
+    return await attachmentUploadCancel(env, user, body);
+  }
+  const attachmentIdMatch = url.pathname.match(/^\/api\/attachments\/(\d+)(\/chunk)?$/);
+  if (attachmentIdMatch) {
+    const attachmentId = Number(attachmentIdMatch[1]);
+    if (request.method === "DELETE" && !attachmentIdMatch[2]) {
+      const pair = await membership(env, user.tg_id);
+      const row = await env.DB.prepare("SELECT id,pair_id FROM memory_attachments WHERE id=?").bind(attachmentId).first();
+      if (!pair || !row || Number(row.pair_id) !== Number(pair.id)) throw new HttpError(404, "Вложение не найдено", "ATTACHMENT_NOT_FOUND");
+      await env.DB.prepare("DELETE FROM memory_attachment_chunks WHERE attachment_id=?").bind(attachmentId).run();
+      await env.DB.prepare("DELETE FROM memory_attachments WHERE id=?").bind(attachmentId).run();
+      return json({ ok: true, deleted: attachmentId });
+    }
+    if (attachmentIdMatch[2]) {
+      if (request.method !== "GET") throw new HttpError(405, "Метод не поддерживается", "METHOD_NOT_ALLOWED");
+      const offset = Number(url.searchParams.get("offset"));
+      const length = Number(url.searchParams.get("length"));
+      const result = await attachmentRead(env, user, attachmentId, offset, length);
+      const bytes = result.data;
+      return json({ offset, length: bytes.length, data_base64: bytesToBase64(bytes) });
+    }
+    if (request.method === "GET") {
+      return json((await attachmentRead(env, user, attachmentId, null, null)).meta);
+    }
+    throw new HttpError(405, "Метод не поддерживается", "METHOD_NOT_ALLOWED");
+  }
   if (request.method === "POST" && url.pathname === "/api/pair/create") {
     await createPair(env, user);
     return json(await state(env, user.tg_id));
@@ -3873,7 +4741,9 @@ async function api(request, env, url, ctx = null) {
                 await env.DB.prepare("INSERT INTO contact_phones(contact_id, phone, sort, created_at) VALUES(?,?,?,?)")
                   .bind(id, phone.phone, phone.sort, phone.created_at).run();
               }
-            } catch {}
+            } catch (rollbackError) {
+              console.error("[metric] rollback_failed", JSON.stringify({ op: "contact_phones_update", id, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+            }
             throw error;
           }
         } else {
@@ -3892,7 +4762,9 @@ async function api(request, env, url, ctx = null) {
             try {
               await env.DB.prepare("DELETE FROM contact_phones WHERE contact_id=?").bind(newId).run();
               await env.DB.prepare("DELETE FROM contacts WHERE id=? AND pair_id=? AND owner_id=?").bind(newId, pair.id, user.tg_id).run();
-            } catch {}
+            } catch (rollbackError) {
+              console.error("[metric] rollback_failed", JSON.stringify({ op: "contact_create", id: newId, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+            }
             throw error;
           }
         }
@@ -3915,6 +4787,208 @@ async function api(request, env, url, ctx = null) {
       return json(await contactsState(env, user.tg_id));
     }
     throw new HttpError(404, "Такого раздела контактов нет", "NOT_FOUND");
+  }
+  // Персональные документы: шифруются тем же DEK личного vault; сервер
+  // хранит ciphertext полей и type_key для навигации, без PII в открытом виде.
+  if (url.pathname.startsWith("/api/documents")) {
+    await rateLimit(env, `documents:${user.tg_id}`, 120, 60);
+    const vault = await env.DB.prepare("SELECT id FROM password_vaults WHERE tg_id=?").bind(user.tg_id).first();
+    if (!vault) throw new HttpError(404, "Сначала создайте хранилище паролей — оно защищает и документы.", "VAULT_NOT_FOUND");
+    const docB64Regex = /^[A-Za-z0-9+/]+={0,2}$/;
+    const docB64Len = (value) => { try { return base64DecodeBytes(value).length; } catch { return -1; } };
+    const docB64Valid = (value, min, max) => typeof value === "string" && docB64Regex.test(value) && value.length % 4 === 0 && docB64Len(value) >= min && docB64Len(value) <= max;
+    const docReject = (payload, allowed) => {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new HttpError(400, "Не удалось прочитать данные документа. Попробуйте ещё раз.", "INVALID_DOCUMENT_BODY");
+      for (const key of Object.keys(payload)) if (!allowed.includes(key)) throw new HttpError(400, "В запросе есть недопустимое поле. Обновите приложение.", "DOCUMENT_INVALID_FIELD");
+    };
+    const typeKeyValid = (value) => typeof value === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(value);
+    const docOut = (row) => ({ id: row.id, type_key: row.type_key, ciphertext: row.ciphertext, iv: row.iv, format_version: Number(row.format_version), created_at: Number(row.created_at), updated_at: Number(row.updated_at) });
+    const stamp = now();
+    if (request.method === "GET" && url.pathname === "/api/documents") {
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 50));
+      const before = String(url.searchParams.get("cursor") || "").trim();
+      const rows = before
+        ? (await env.DB.prepare("SELECT id,type_key,ciphertext,iv,format_version,created_at,updated_at FROM document_entries WHERE tg_id=? AND vault_id=? AND id<? ORDER BY id DESC LIMIT ?").bind(user.tg_id, vault.id, before, limit + 1).all()).results || []
+        : (await env.DB.prepare("SELECT id,type_key,ciphertext,iv,format_version,created_at,updated_at FROM document_entries WHERE tg_id=? AND vault_id=? ORDER BY id DESC LIMIT ?").bind(user.tg_id, vault.id, limit + 1).all()).results || [];
+      const hasMore = rows.length > limit;
+      const items = rows.slice(0, limit).map(docOut);
+      return json({ items, next_cursor: hasMore && items.length ? items[items.length - 1].id : null, has_more: hasMore });
+    }
+    if (request.method === "POST" && url.pathname === "/api/documents") {
+      docReject(body, ["id", "type_key", "ciphertext", "iv", "format_version"]);
+      if (!typeKeyValid(body.type_key)) throw new HttpError(400, "Неизвестный тип документа.", "INVALID_DOCUMENT_TYPE");
+      if (!docB64Valid(body.ciphertext, 16, 128 * 1024)) throw new HttpError(400, "Не удалось сохранить документ: данные повреждены.", "INVALID_CIPHERTEXT");
+      if (!docB64Valid(body.iv, 12, 24)) throw new HttpError(400, "Не удалось надёжно зашифровать документ.", "INVALID_IV");
+      const formatVersion = Number(body.format_version || 1);
+      if (!Number.isInteger(formatVersion) || formatVersion < 1 || formatVersion > 10) throw new HttpError(400, "Приложение устарело. Обновите Mini App.", "INVALID_FORMAT");
+      const requestedId = body.id ? String(body.id) : "";
+      if (requestedId && !/^d_[A-Za-z0-9-]{8,64}$/.test(requestedId)) throw new HttpError(400, "Не удалось определить документ. Закройте окно и попробуйте снова.", "INVALID_ID");
+      const id = requestedId || ("d_" + crypto.randomUUID());
+      await env.DB.prepare("INSERT INTO document_entries(id,vault_id,tg_id,type_key,ciphertext,iv,format_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        .bind(id, vault.id, user.tg_id, body.type_key, body.ciphertext, body.iv, formatVersion, stamp, stamp).run();
+      return json({ item: docOut({ id, type_key: body.type_key, ciphertext: body.ciphertext, iv: body.iv, format_version: formatVersion, created_at: stamp, updated_at: stamp }) });
+    }
+    const docMatch = url.pathname.match(/^\/api\/documents\/([A-Za-z0-9_:-]+)$/);
+    if (docMatch && request.method === "PATCH") {
+      docReject(body, ["type_key", "ciphertext", "iv", "format_version"]);
+      if (!typeKeyValid(body.type_key)) throw new HttpError(400, "Неизвестный тип документа.", "INVALID_DOCUMENT_TYPE");
+      if (!docB64Valid(body.ciphertext, 16, 128 * 1024)) throw new HttpError(400, "Не удалось сохранить документ: данные повреждены.", "INVALID_CIPHERTEXT");
+      if (!docB64Valid(body.iv, 12, 24)) throw new HttpError(400, "Не удалось надёжно зашифровать документ.", "INVALID_IV");
+      const formatVersion = Number(body.format_version || 1);
+      if (!Number.isInteger(formatVersion) || formatVersion < 1 || formatVersion > 10) throw new HttpError(400, "Приложение устарело. Обновите Mini App.", "INVALID_FORMAT");
+      const changed = await env.DB.prepare("UPDATE document_entries SET type_key=?, ciphertext=?, iv=?, format_version=?, updated_at=? WHERE id=? AND vault_id=? AND tg_id=?")
+        .bind(body.type_key, body.ciphertext, body.iv, formatVersion, stamp, docMatch[1], vault.id, user.tg_id).run();
+      if (!Number(changed.meta.changes)) throw new HttpError(404, "Документ уже удалён или недоступен.", "NOT_FOUND");
+      return json({ ok: true });
+    }
+    if (docMatch && request.method === "DELETE") {
+      const removed = await env.DB.prepare("DELETE FROM document_entries WHERE id=? AND vault_id=? AND tg_id=?").bind(docMatch[1], vault.id, user.tg_id).run();
+      if (!Number(removed.meta.changes)) throw new HttpError(404, "Документ уже удалён или недоступен.", "NOT_FOUND");
+      await env.DB.prepare("DELETE FROM document_attachments WHERE document_id=? AND tg_id=?").bind(docMatch[1], user.tg_id).run();
+      return json({ ok: true });
+    }
+    const docAttMatch = url.pathname.match(/^\/api\/documents\/([A-Za-z0-9_:-]+)\/attachments$/);
+    if (docAttMatch && request.method === "GET") {
+      const owner = await env.DB.prepare("SELECT id FROM document_entries WHERE id=? AND tg_id=?").bind(docAttMatch[1], user.tg_id).first();
+      if (!owner) throw new HttpError(404, "Документ уже удалён или недоступен.", "NOT_FOUND");
+      const rows = (await env.DB.prepare("SELECT id,filename,extension,mime_type,size,sha256,created_at FROM document_attachments WHERE document_id=? AND tg_id=? ORDER BY id ASC").bind(docAttMatch[1], user.tg_id).all()).results || [];
+      return json({ items: rows.map((row) => ({ id: Number(row.id), filename: row.filename, extension: row.extension, mime_type: row.mime_type, size: Number(row.size), sha256: row.sha256, created_at: Number(row.created_at) })) });
+    }
+    if (docAttMatch && request.method === "POST") {
+      docReject(body, ["filename", "extension", "mime_type", "data"]);
+      const allowedExt = ["jpg","jpeg","png","webp","heic","pdf","txt","doc","docx","xls","xlsx"];
+      const extension = String(body.extension || "").toLowerCase();
+      if (!allowedExt.includes(extension)) throw new HttpError(400, "Этот формат файла не поддерживается. Прикрепите фото, PDF или документ Office.", "INVALID_ATTACHMENT");
+      const filename = String(body.filename || "").trim().slice(0, 180) || ("document." + extension);
+      if (!docB64Valid(body.data, 1, 8 * 1024 * 1024)) throw new HttpError(400, "Файл слишком большой или повреждён. Для вложений документов используйте файл до 8 МБ.", "INVALID_ATTACHMENT");
+      const bytes = base64DecodeBytes(body.data);
+      const digest = await createSha256(bytes);
+      const inserted = await env.DB.prepare("INSERT INTO document_attachments(document_id,tg_id,filename,extension,mime_type,size,sha256,data,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        .bind(docAttMatch[1], user.tg_id, filename, extension, String(body.mime_type || "application/octet-stream").slice(0, 120), bytes.length, digest, bytes, stamp).run();
+      const id = Number(inserted.meta.last_row_id || 0);
+      return json({ item: { id, filename, extension, mime_type: String(body.mime_type || "application/octet-stream"), size: bytes.length, sha256: digest } });
+    }
+    const attDelMatch = url.pathname.match(/^\/api\/documents\/([A-Za-z0-9_:-]+)\/attachments\/(\d+)$/);
+    if (attDelMatch && request.method === "DELETE") {
+      const removed = await env.DB.prepare("DELETE FROM document_attachments WHERE id=? AND document_id=? AND tg_id=?").bind(Number(attDelMatch[2]), attDelMatch[1], user.tg_id).run();
+      if (!Number(removed.meta.changes)) throw new HttpError(404, "Вложение уже удалено.", "NOT_FOUND");
+      return json({ ok: true });
+    }
+    const attGetMatch = url.pathname.match(/^\/api\/documents\/([A-Za-z0-9_:-]+)\/attachments\/(\d+)\/file$/);
+    if (attGetMatch && request.method === "GET") {
+      const row = await env.DB.prepare("SELECT filename,extension,mime_type,size,data FROM document_attachments WHERE id=? AND document_id=? AND tg_id=?").bind(Number(attGetMatch[2]), attGetMatch[1], user.tg_id).first();
+      if (!row) throw new HttpError(404, "Вложение уже удалено.", "NOT_FOUND");
+      return json({ filename: row.filename, extension: row.extension, mime_type: row.mime_type, size: Number(row.size), data: base64EncodeBytes(row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data || [])) });
+    }
+    throw new HttpError(404, "Такого раздела документов нет.", "NOT_FOUND");
+  }
+  // Персональное E2E-хранилище паролей: сервер видит только шифротекст и
+  // метаданные KDF. Мастер-пароль, DEK, KEK и recovery key сюда не попадают.
+  if (url.pathname.startsWith("/api/vault")) {
+    await rateLimit(env, `vault:${user.tg_id}`, 120, 60);
+    const vault = await env.DB.prepare("SELECT id,tg_id,kdf_algorithm,kdf_parameters,salt,wrapped_dek,wrap_iv,recovery_wrapped_dek,recovery_iv,format_version,created_at,updated_at FROM password_vaults WHERE tg_id=?").bind(user.tg_id).first();
+    const vaultMeta = (row) => row ? {
+      id: Number(row.id), kdf_algorithm: row.kdf_algorithm,
+      kdf_parameters: (() => { try { return JSON.parse(row.kdf_parameters); } catch { return null; } })(),
+      salt: row.salt, wrapped_dek: row.wrapped_dek, wrap_iv: row.wrap_iv,
+      recovery_enabled: Boolean(row.recovery_wrapped_dek && row.recovery_iv),
+      recovery_wrapped_dek: row.recovery_wrapped_dek || null, recovery_iv: row.recovery_iv || null,
+      format_version: Number(row.format_version), created_at: Number(row.created_at), updated_at: Number(row.updated_at)
+    } : null;
+    const entryOut = (row) => ({ id: row.id, ciphertext: row.ciphertext, iv: row.iv, format_version: Number(row.format_version), created_at: Number(row.created_at), updated_at: Number(row.updated_at) });
+    const vaultBase64Regex = /^[A-Za-z0-9+/]+={0,2}$/;
+    const vaultBytesLength = (value) => { try { return base64DecodeBytes(value).length; } catch { return -1; } };
+    const vaultBase64Valid = (value, min, max) => typeof value === "string" && vaultBase64Regex.test(value) && value.length % 4 === 0 && vaultBytesLength(value) >= min && vaultBytesLength(value) <= max;
+    const vaultRejectFields = (payload, allowed) => {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new HttpError(400, "Некорректные данные хранилища", "INVALID_VAULT_BODY");
+      for (const key of Object.keys(payload)) {
+        if (!allowed.includes(key)) throw new HttpError(400, "Недопустимое поле запроса", "VAULT_INVALID_FIELD");
+      }
+    };
+    const stamp = now();
+    if (request.method === "GET" && url.pathname === "/api/vault") {
+      if (!vault) return json({ vault: null, entries: [], next_cursor: null, has_more: false });
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 50));
+      const before = String(url.searchParams.get("cursor") || "").trim();
+      const rows = before
+        ? (await env.DB.prepare("SELECT id,ciphertext,iv,format_version,created_at,updated_at FROM password_entries WHERE tg_id=? AND vault_id=? AND id<? ORDER BY id DESC LIMIT ?").bind(user.tg_id, vault.id, before, limit + 1).all()).results || []
+        : (await env.DB.prepare("SELECT id,ciphertext,iv,format_version,created_at,updated_at FROM password_entries WHERE tg_id=? AND vault_id=? ORDER BY id DESC LIMIT ?").bind(user.tg_id, vault.id, limit + 1).all()).results || [];
+      const hasMore = rows.length > limit;
+      const entries = rows.slice(0, limit).map(entryOut);
+      return json({ vault: vaultMeta(vault), entries, next_cursor: hasMore && entries.length ? entries[entries.length - 1].id : null, has_more: hasMore });
+    }
+    if (request.method === "POST" && url.pathname === "/api/vault/setup") {
+      vaultRejectFields(body, ["kdf_algorithm", "kdf_parameters", "salt", "wrapped_dek", "wrap_iv", "recovery_wrapped_dek", "recovery_iv", "format_version"]);
+      if (vault) throw new HttpError(409, "Хранилище уже настроено", "VAULT_EXISTS");
+      const kdfAlgorithm = String(body.kdf_algorithm || "");
+      if (kdfAlgorithm !== "PBKDF2-SHA256") throw new HttpError(400, "Неподдерживаемая функция вывода ключа", "INVALID_KDF");
+      const params = body.kdf_parameters;
+      if (!params || typeof params !== "object" || Array.isArray(params) || params.iterations !== 600000 || params.hash !== "SHA-256") throw new HttpError(400, "Проверьте параметры вывода ключа", "INVALID_KDF_PARAMS");
+      if (!vaultBase64Valid(body.salt, 16, 64)) throw new HttpError(400, "Некорректная соль", "INVALID_SALT");
+      if (!vaultBase64Valid(body.wrapped_dek, 32, 512)) throw new HttpError(400, "Некорректный зашифрованный ключ", "INVALID_WRAPPED_DEK");
+      if (!vaultBase64Valid(body.wrap_iv, 12, 24)) throw new HttpError(400, "Некорректный вектор", "INVALID_IV");
+      const recoveryWrapped = body.recovery_wrapped_dek || null;
+      const recoveryIv = body.recovery_iv || null;
+      if ((recoveryWrapped && !recoveryIv) || (!recoveryWrapped && recoveryIv)) throw new HttpError(400, "Неполные данные восстановления", "INVALID_RECOVERY");
+      if (recoveryWrapped && !vaultBase64Valid(recoveryWrapped, 32, 512)) throw new HttpError(400, "Некорректный ключ восстановления", "INVALID_RECOVERY");
+      if (recoveryIv && !vaultBase64Valid(recoveryIv, 12, 24)) throw new HttpError(400, "Некорректный вектор восстановления", "INVALID_RECOVERY");
+      const formatVersion = Number(body.format_version || 1);
+      if (!Number.isInteger(formatVersion) || formatVersion < 1 || formatVersion > 10) throw new HttpError(400, "Неподдерживаемая версия формата", "INVALID_FORMAT");
+      await env.DB.prepare("INSERT INTO password_vaults(tg_id,kdf_algorithm,kdf_parameters,salt,wrapped_dek,wrap_iv,recovery_wrapped_dek,recovery_iv,format_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(user.tg_id, kdfAlgorithm, JSON.stringify({ iterations: 600000, hash: "SHA-256" }), body.salt, body.wrapped_dek, body.wrap_iv, recoveryWrapped, recoveryIv, formatVersion, stamp, stamp).run();
+      return json({ vault: vaultMeta(await env.DB.prepare("SELECT id,tg_id,kdf_algorithm,kdf_parameters,salt,wrapped_dek,wrap_iv,recovery_wrapped_dek,recovery_iv,format_version,created_at,updated_at FROM password_vaults WHERE tg_id=?").bind(user.tg_id).first()), entries: [], next_cursor: null, has_more: false });
+    }
+    if (request.method === "POST" && url.pathname === "/api/vault/entries") {
+      vaultRejectFields(body, ["id", "ciphertext", "iv", "format_version"]);
+      if (!vault) throw new HttpError(404, "Хранилище не настроено", "VAULT_NOT_FOUND");
+      if (!vaultBase64Valid(body.ciphertext, 16, 128 * 1024)) throw new HttpError(400, "Некорректные данные записи", "INVALID_CIPHERTEXT");
+      if (!vaultBase64Valid(body.iv, 12, 24)) throw new HttpError(400, "Некорректный вектор", "INVALID_IV");
+      const formatVersion = Number(body.format_version || 1);
+      if (!Number.isInteger(formatVersion) || formatVersion < 1 || formatVersion > 10) throw new HttpError(400, "Неподдерживаемая версия формата", "INVALID_FORMAT");
+      const requestedId = body.id ? String(body.id) : "";
+      if (requestedId && !/^e_[A-Za-z0-9-]{8,64}$/.test(requestedId)) throw new HttpError(400, "Некорректный идентификатор записи", "INVALID_ID");
+      const id = requestedId || ("e_" + crypto.randomUUID());
+      await env.DB.prepare("INSERT INTO password_entries(id,vault_id,tg_id,ciphertext,iv,format_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(id, vault.id, user.tg_id, body.ciphertext, body.iv, formatVersion, stamp, stamp).run();
+      return json({ entry: entryOut({ id, ciphertext: body.ciphertext, iv: body.iv, format_version: formatVersion, created_at: stamp, updated_at: stamp }) });
+    }
+    const entryMatch = url.pathname.match(/^\/api\/vault\/entries\/([A-Za-z0-9_:-]+)$/);
+    if (entryMatch && request.method === "PATCH") {
+      vaultRejectFields(body, ["ciphertext", "iv", "format_version"]);
+      if (!vault) throw new HttpError(404, "Хранилище не настроено", "VAULT_NOT_FOUND");
+      if (!vaultBase64Valid(body.ciphertext, 16, 128 * 1024)) throw new HttpError(400, "Некорректные данные записи", "INVALID_CIPHERTEXT");
+      if (!vaultBase64Valid(body.iv, 12, 24)) throw new HttpError(400, "Некорректный вектор", "INVALID_IV");
+      const formatVersion = Number(body.format_version || 1);
+      if (!Number.isInteger(formatVersion) || formatVersion < 1 || formatVersion > 10) throw new HttpError(400, "Неподдерживаемая версия формата", "INVALID_FORMAT");
+      const changed = await env.DB.prepare("UPDATE password_entries SET ciphertext=?, iv=?, format_version=?, updated_at=? WHERE id=? AND vault_id=? AND tg_id=?")
+        .bind(body.ciphertext, body.iv, formatVersion, stamp, entryMatch[1], vault.id, user.tg_id).run();
+      if (!Number(changed.meta.changes)) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+      return json({ ok: true });
+    }
+    if (entryMatch && request.method === "DELETE") {
+      if (!vault) throw new HttpError(404, "Хранилище не настроено", "VAULT_NOT_FOUND");
+      const removed = await env.DB.prepare("DELETE FROM password_entries WHERE id=? AND vault_id=? AND tg_id=?").bind(entryMatch[1], vault.id, user.tg_id).run();
+      if (!Number(removed.meta.changes)) throw new HttpError(404, "Запись не найдена", "NOT_FOUND");
+      return json({ ok: true });
+    }
+    if (request.method === "POST" && url.pathname === "/api/vault/recovery/rotate") {
+      vaultRejectFields(body, ["recovery_wrapped_dek", "recovery_iv"]);
+      if (!vault) throw new HttpError(404, "Хранилище не настроено", "VAULT_NOT_FOUND");
+      if (!vaultBase64Valid(body.recovery_wrapped_dek, 32, 512)) throw new HttpError(400, "Некорректный ключ восстановления", "INVALID_RECOVERY");
+      if (!vaultBase64Valid(body.recovery_iv, 12, 24)) throw new HttpError(400, "Некорректный вектор восстановления", "INVALID_RECOVERY");
+      await env.DB.prepare("UPDATE password_vaults SET recovery_wrapped_dek=?, recovery_iv=?, updated_at=? WHERE id=? AND tg_id=?")
+        .bind(body.recovery_wrapped_dek, body.recovery_iv, stamp, vault.id, user.tg_id).run();
+      return json({ ok: true });
+    }
+    if (request.method === "POST" && url.pathname === "/api/vault/reset") {
+      vaultRejectFields(body, ["confirm"]);
+      if (body.confirm !== true) throw new HttpError(400, "Подтвердите сброс хранилища", "CONFIRM_REQUIRED");
+      if (!vault) return json({ ok: true });
+      await env.DB.prepare("DELETE FROM password_entries WHERE vault_id=? AND tg_id=?").bind(vault.id, user.tg_id).run();
+      await env.DB.prepare("DELETE FROM password_vaults WHERE id=? AND tg_id=?").bind(vault.id, user.tg_id).run();
+      return json({ ok: true });
+    }
+    throw new HttpError(404, "Такого маршрута хранилища нет", "NOT_FOUND");
   }
   // Личные заметки: доступны только автору (tg_id из сессии), партнёр чужой
   // список не видит ни по списку, ни по id. Пароль на просмотр проверяет
@@ -4849,7 +5923,7 @@ async function api(request, env, url, ctx = null) {
   // Личные журналы не принадлежат пространству пары: заметки, здоровье и
   // трекер Фло хранятся по tg_id и остаются доступными, пока партнёр не
   // вернулся (иначе владелица не может отметить месячные или приём).
-  const SOLO_ALLOWED_PREFIXES = ["/api/notes", "/api/health/", "/api/cycle/"];
+  const SOLO_ALLOWED_PREFIXES = ["/api/notes", "/api/health/", "/api/cycle/", "/api/vault", "/api/documents"];
   const soloAllowedPath = SOLO_ALLOWED_PATHS.has(url.pathname)
     || SOLO_ALLOWED_PREFIXES.some((prefix) => url.pathname === prefix || url.pathname.startsWith(prefix));
   if (Number(pair.awaiting_return) === 1 && request.method !== "GET" && !soloAllowedPath) {
@@ -5827,8 +6901,9 @@ async function api(request, env, url, ctx = null) {
     const monthly = body.monthly === true ? 1 : 0;
     const yearly = monthly ? 0 : (body.yearly === true ? 1 : 0);
     if ((monthly || yearly) && !day) throw new HttpError(400, "Для повтора выберите дату", "INVALID_DATE");
-    await env.DB.prepare("INSERT INTO tasks(pair_id,title,day,time,monthly,yearly,is_private,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+    const insertedTask = await env.DB.prepare("INSERT INTO tasks(pair_id,title,day,time,monthly,yearly,is_private,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
       .bind(pair.id, title, day, time, monthly, yearly, isPrivate, user.tg_id, now()).run();
+    if (typeof saveEntityTags === "function") await saveEntityTags(env, pair.id, user.tg_id, "tasks", Number(insertedTask?.meta?.last_row_id || 0), body.tags);
     return json(await state(env, user.tg_id));
   }
   if (request.method === "POST" && url.pathname === "/api/dates") {
@@ -5848,8 +6923,9 @@ async function api(request, env, url, ctx = null) {
     // PD-DATES-002: флаг лет — только для birthday/ежегодной даты и только
     // по явному boolean true; разовый и ежемесячный режимы всегда дают 0.
     const showYears = showYearsValue(body.show_years, kind, recurs, monthly);
-    await env.DB.prepare("INSERT INTO dates(pair_id,title,day,time,recurs,monthly,is_private,created_by,kind,show_years,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+    const insertedDate = await env.DB.prepare("INSERT INTO dates(pair_id,title,day,time,recurs,monthly,is_private,created_by,kind,show_years,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
       .bind(pair.id, title, clean(body.day), time, recurs, monthly, isPrivate, user.tg_id, kind, showYears, now()).run();
+    if (typeof saveEntityTags === "function") await saveEntityTags(env, pair.id, user.tg_id, "dates", Number(insertedDate?.meta?.last_row_id || 0), body.tags);
     return json(await state(env, user.tg_id));
   }
   if (request.method === "POST" && url.pathname === "/api/memories") {
@@ -5862,7 +6938,9 @@ async function api(request, env, url, ctx = null) {
     const memoryDay = day || localDay(pair.timezone);
     const inserted = await env.DB.prepare("INSERT INTO memories(pair_id,author_id,title,body,day,created_at) VALUES(?,?,?,?,?,?)")
       .bind(pair.id, user.tg_id, title, text, memoryDay, now()).run();
-    return json({ ...(await state(env, user.tg_id)), memory_id: Number(inserted?.meta?.last_row_id) || 0 });
+    const newMemoryId = Number(inserted?.meta?.last_row_id || 0);
+    if (typeof saveEntityTags === "function") await saveEntityTags(env, pair.id, user.tg_id, "memories", newMemoryId, body.tags);
+    return json({ ...(await state(env, user.tg_id)), memory_id: newMemoryId });
   }
   if (request.method === "POST" && url.pathname === "/api/wishes") {
     validateSchema(body, {
@@ -5940,7 +7018,10 @@ async function api(request, env, url, ctx = null) {
           .bind(pair.id, user.tg_id, title, note, now(), savingRow?.id ?? null).run();
       } catch (error) {
         if (savingRow?.id) {
-          try { await env.DB.prepare("DELETE FROM savings WHERE id=?").bind(savingRow.id).run(); } catch {}
+          try { await env.DB.prepare("DELETE FROM savings WHERE id=?").bind(savingRow.id).run(); }
+          catch (rollbackError) {
+            console.error("[metric] rollback_failed", JSON.stringify({ op: "trip_saving_create", id: savingRow.id, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+          }
         }
         throw error;
       }
@@ -5974,7 +7055,10 @@ async function api(request, env, url, ctx = null) {
         .bind(goal.id, pair.id, user.tg_id, now(), JSON.stringify(items)).run();
     } catch (error) {
       // Компенсация: цель без пунктов не должна остаться в базе.
-      try { await env.DB.prepare("DELETE FROM goals WHERE id=?").bind(goal.id).run(); } catch {}
+      try { await env.DB.prepare("DELETE FROM goals WHERE id=?").bind(goal.id).run(); }
+      catch (rollbackError) {
+        console.error("[metric] rollback_failed", JSON.stringify({ op: "goal_create", id: goal.id, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+      }
       throw error;
     }
     return json(await state(env, user.tg_id));
@@ -6110,7 +7194,9 @@ async function api(request, env, url, ctx = null) {
       // Частично созданная группа убирается; триггер сносит и её элементы.
       try {
         await env.DB.prepare("DELETE FROM movie_groups WHERE id=? AND pair_id=?").bind(groupId, pair.id).run();
-      } catch {}
+      } catch (rollbackError) {
+        console.error("[metric] rollback_failed", JSON.stringify({ op: "movie_group_create", id: groupId, error: String(rollbackError?.message || rollbackError).slice(0, 200) }));
+      }
       // Гонка: партнёр успел включить фильм в свою группу — UNIQUE(movie_id).
       if (String(error?.message || "").includes("UNIQUE constraint failed")) {
         throw new HttpError(409, "Часть фильмов уже состоит в группе", "ALREADY_GROUPED");
@@ -6466,7 +7552,16 @@ async function callbackSignature(env, payload) {
 // В query — только тип цели, дата и числовой id: имён, дозировок и прочих
 // персональных данных в ссылке нет.
 function actionTargetUrl(env, requestUrl, target) {
-  const url = parseUrlString(appUrl(env, requestUrl));
+  const base = appUrl(env, requestUrl);
+  const url = parseUrlString(base);
+  if (!url) {
+    // Внутренний адрес из конфигурации с неразборчивым query не должен
+    // ронять отправку уведомления: собираем dp_*-параметры напрямую.
+    const params = [`dp_v=1`, `dp_target=${encodeURIComponent(target.type)}`];
+    if (target.day) params.push(`dp_day=${encodeURIComponent(target.day)}`);
+    if (Number.isInteger(target.id)) params.push(`dp_id=${target.id}`);
+    return `${base}${base.includes("?") ? "&" : "?"}${params.join("&")}`;
+  }
   url.searchParams.set("dp_v", "1");
   url.searchParams.set("dp_target", target.type);
   if (target.day) url.searchParams.set("dp_day", target.day);
@@ -9728,6 +10823,26 @@ async function ensureSchema(env) {
     `CREATE TABLE IF NOT EXISTS photo_uploads (id TEXT PRIMARY KEY,owner_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,entity_type TEXT NOT NULL DEFAULT 'memory',entity_id INTEGER NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,chunk_size INTEGER NOT NULL,total_chunks INTEGER NOT NULL,sha256 TEXT,operation_id TEXT,status TEXT NOT NULL DEFAULT 'pending',result_photo_id INTEGER,result_json TEXT,started_at INTEGER,completed_at INTEGER,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
     `CREATE INDEX IF NOT EXISTS idx_photo_uploads_expires ON photo_uploads(expires_at)`,
     `CREATE TABLE IF NOT EXISTS photo_upload_chunks (upload_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,size INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY (upload_id,chunk_index))`,
+    `CREATE TABLE IF NOT EXISTS memory_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL,owner_id INTEGER NOT NULL,memory_id INTEGER NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,data BLOB NOT NULL,operation_id TEXT,created_at INTEGER NOT NULL)`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_attachments_operation ON memory_attachments(pair_id,operation_id) WHERE operation_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_memory_attachments_memory ON memory_attachments(memory_id,id)`,
+    `CREATE TABLE IF NOT EXISTS memory_attachment_chunks (attachment_id INTEGER NOT NULL,chunk_index INTEGER NOT NULL,size INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY (attachment_id,chunk_index))`,
+    `CREATE TABLE IF NOT EXISTS memory_attachment_uploads (id TEXT PRIMARY KEY,owner_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,memory_id INTEGER NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,chunk_size INTEGER NOT NULL,total_chunks INTEGER NOT NULL,sha256 TEXT,operation_id TEXT,status TEXT NOT NULL DEFAULT 'pending',result_attachment_id INTEGER,started_at INTEGER,completed_at INTEGER,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_memory_attachment_uploads_expires ON memory_attachment_uploads(expires_at)`,
+    `CREATE TABLE IF NOT EXISTS memory_attachment_upload_chunks (upload_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,size INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY (upload_id,chunk_index))`,
+    `CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL,label TEXT NOT NULL,label_norm TEXT NOT NULL,created_by INTEGER NOT NULL,created_at INTEGER NOT NULL)`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_pair_norm ON tags(pair_id,label_norm)`,
+    `CREATE TABLE IF NOT EXISTS task_tags (task_id INTEGER NOT NULL,tag_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,PRIMARY KEY (task_id,tag_id))`,
+    `CREATE TABLE IF NOT EXISTS date_tags (date_id INTEGER NOT NULL,tag_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,PRIMARY KEY (date_id,tag_id))`,
+    `CREATE TABLE IF NOT EXISTS memory_tags (memory_id INTEGER NOT NULL,tag_id INTEGER NOT NULL,pair_id INTEGER NOT NULL,PRIMARY KEY (memory_id,tag_id))`,
+    `CREATE INDEX IF NOT EXISTS idx_task_tags_task ON task_tags(task_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_date_tags_date ON date_tags(date_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_date_tags_tag ON date_tags(tag_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_memory_tags_memory ON memory_tags(memory_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_memory_tags_tag ON memory_tags(tag_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_memories_pair_day ON memories(pair_id, day, id)`,
+    `CREATE INDEX IF NOT EXISTS idx_memory_attachments_owner ON memory_attachments(pair_id, memory_id)`,
     `CREATE TABLE IF NOT EXISTS wishes (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,owner_id INTEGER NOT NULL,body TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,done_at INTEGER,created_at INTEGER NOT NULL,url TEXT,comment TEXT,is_private INTEGER NOT NULL DEFAULT 0,shared_at INTEGER,photo_id INTEGER)`,
     `CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,author_id INTEGER NOT NULL,body TEXT NOT NULL,source TEXT,created_at INTEGER NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS places (id INTEGER PRIMARY KEY AUTOINCREMENT,pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,created_by INTEGER NOT NULL,title TEXT NOT NULL,note TEXT,url TEXT,visited INTEGER NOT NULL DEFAULT 0,visited_at INTEGER,visited_by INTEGER,created_at INTEGER NOT NULL)`,
@@ -9757,8 +10872,8 @@ async function ensureSchema(env) {
     `CREATE INDEX IF NOT EXISTS idx_cycle_periods_tg_start ON cycle_periods(tg_id,start_date)`,
     `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_insert BEFORE INSERT ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.tg_id=NEW.tg_id AND old.start_date<>NEW.start_date AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
     `CREATE TRIGGER IF NOT EXISTS cycle_periods_no_overlap_update BEFORE UPDATE OF tg_id,start_date,end_date,end_unknown ON cycle_periods WHEN EXISTS (SELECT 1 FROM cycle_periods old WHERE old.id<>NEW.id AND old.tg_id=NEW.tg_id AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END`,
-    `CREATE TRIGGER IF NOT EXISTS memories_after_delete_cleanup AFTER DELETE ON memories BEGIN DELETE FROM photo_data_chunks WHERE photo_id IN (SELECT id FROM photos WHERE entity_type='memory' AND entity_id=OLD.id); DELETE FROM photos WHERE entity_type='memory' AND entity_id=OLD.id; END`,
-    `CREATE TRIGGER IF NOT EXISTS photos_memory_limit_before_insert BEFORE INSERT ON photos WHEN NEW.entity_type='memory' AND (SELECT COUNT(*) FROM photos WHERE entity_type='memory' AND entity_id=NEW.entity_id) >= 5 BEGIN SELECT RAISE(ABORT,'PHOTO_LIMIT_REACHED'); END`,
+    `CREATE TRIGGER IF NOT EXISTS memories_after_delete_cleanup AFTER DELETE ON memories BEGIN DELETE FROM photo_data_chunks WHERE photo_id IN (SELECT id FROM photos WHERE entity_type='memory' AND entity_id=OLD.id); DELETE FROM photos WHERE entity_type='memory' AND entity_id=OLD.id; DELETE FROM memory_attachment_chunks WHERE attachment_id IN (SELECT id FROM memory_attachments WHERE memory_id=OLD.id); DELETE FROM memory_attachments WHERE memory_id=OLD.id; DELETE FROM memory_attachment_upload_chunks WHERE upload_id IN (SELECT id FROM memory_attachment_uploads WHERE memory_id=OLD.id); DELETE FROM memory_attachment_uploads WHERE memory_id=OLD.id; END`,
+    `DROP TRIGGER IF EXISTS photos_memory_limit_before_insert`,
     `CREATE TRIGGER IF NOT EXISTS wishes_after_delete_cleanup AFTER DELETE ON wishes BEGIN DELETE FROM photo_data_chunks WHERE photo_id IN (SELECT id FROM photos WHERE entity_type='wish' AND entity_id=OLD.id); DELETE FROM photos WHERE entity_type='wish' AND entity_id=OLD.id; END`,
     `CREATE TABLE IF NOT EXISTS cycle_logs (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL,date TEXT NOT NULL,flow TEXT,clots INTEGER NOT NULL DEFAULT 0,energy TEXT,mood TEXT,symptoms TEXT,symptoms_clear INTEGER NOT NULL DEFAULT 0,note TEXT,sex TEXT,sex_count INTEGER NOT NULL DEFAULT 1,leakage TEXT,pain_score INTEGER,pain_locations TEXT,life_impact TEXT,mucus TEXT,sleep_hours REAL,sleep_quality TEXT,stress TEXT,sick INTEGER NOT NULL DEFAULT 0,travel INTEGER NOT NULL DEFAULT 0,weight_kg REAL,bleeding_details TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(tg_id,date))`,
     `CREATE INDEX IF NOT EXISTS idx_cycle_logs_tg_date ON cycle_logs(tg_id,date)`,
@@ -9784,6 +10899,14 @@ async function ensureSchema(env) {
     // Личные заметки (паритет с migrations/0054): персональные записи автора
     // (tg_id). Пароль на просмотр живёт на устройстве клиента, сервером не
     // хранится; заметки не входят в /api/state.
+    `CREATE TABLE IF NOT EXISTS document_entries (id TEXT PRIMARY KEY,vault_id INTEGER NOT NULL,tg_id INTEGER NOT NULL,type_key TEXT NOT NULL,ciphertext TEXT NOT NULL,iv TEXT NOT NULL,format_version INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_document_entries_owner ON document_entries(tg_id, id)`,
+    `CREATE TABLE IF NOT EXISTS document_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT,document_id TEXT NOT NULL,tg_id INTEGER NOT NULL,filename TEXT NOT NULL,extension TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,data BLOB NOT NULL,created_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_document_attachments_owner ON document_attachments(tg_id, document_id, id)`,
+    `CREATE TABLE IF NOT EXISTS password_vaults (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL UNIQUE,kdf_algorithm TEXT NOT NULL,kdf_parameters TEXT NOT NULL,salt TEXT NOT NULL,wrapped_dek TEXT NOT NULL,wrap_iv TEXT NOT NULL,recovery_wrapped_dek TEXT,recovery_iv TEXT,format_version INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS password_entries (id TEXT PRIMARY KEY,vault_id INTEGER NOT NULL,tg_id INTEGER NOT NULL,ciphertext TEXT NOT NULL,iv TEXT NOT NULL,format_version INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_password_entries_owner ON password_entries(tg_id,id)`,
+    `CREATE INDEX IF NOT EXISTS idx_password_entries_vault ON password_entries(vault_id)`,
     `CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER NOT NULL,title TEXT NOT NULL,body TEXT,comment TEXT,url TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
     `CREATE INDEX IF NOT EXISTS idx_notes_tg ON notes(tg_id,updated_at)`,
     // Кнопки действий в уведомлениях (паритет с migrations/0046): одноразовые

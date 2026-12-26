@@ -516,8 +516,8 @@ test("инициализация ждёт полной предзагрузки 
   ok(initStart >= 0 && renderAt > initStart && preloadAt > initStart && preloadAt < renderAt,
     "preloadAllArchives должен завершиться до первого render()");
   const beforeRender = source.slice(initStart, renderAt);
-  equal((beforeRender.match(/request\("\/api\/state"\)/g) || []).length, 2,
-    "до старта нужны состояние и его повторная сверка");
+  equal((beforeRender.match(/request\("\/api\/state"\)/g) || []).length, 1,
+    "состояние на старте запрашивается один раз — повторная сверка тратила лишний вызов");
 });
 
 // ------------------------------------------------------------------

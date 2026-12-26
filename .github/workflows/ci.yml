@@ -37,3 +37,25 @@ jobs:
 
       - name: Compile Python sources
         run: python -m compileall -q duoplan scripts
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run static build test
+        run: node --test tests/test_static_build.test.mjs
+
+      - name: Run Node tests
+        run: npm test
+
+      - name: Build static bundle
+        run: npm run build:static

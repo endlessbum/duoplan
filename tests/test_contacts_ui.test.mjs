@@ -13,7 +13,7 @@ const sectionStart = source.lastIndexOf("// ------------------------------------
 const section = source.slice(sectionStart, source.indexOf("// PD-QUOTES-001: цитата хранит только то, кто из пары её сказал"));
 
 const stubs = `
-  const appState = { user: { tg_id: 777, gender: "female" }, pair: { id: 1, timezone: "Europe/Moscow", partner_gender: "male" } };
+  const appState = { user: { tg_id: 777, gender: "female" }, pair: { id: 1, timezone: "Europe/Moscow", partner_gender: "male", user_b: 2 } };
   let memoriesView = "contacts";
   let dialog = null, dialogContext = null, dialogFields = null;
   const document = {
@@ -25,6 +25,7 @@ const stubs = `
   };
   function showToast(m) { globalThis.__toasts.push(m); }
   function handleRequestError() {}
+  function partnerMissing() { return !appState?.pair?.user_b; }
   function render() {}
   function openDialog(config) { globalThis.__dialog = config; }
   const EDIT_ICON = "e", DELETE_ICON = "d", COPY_ICON = "c";

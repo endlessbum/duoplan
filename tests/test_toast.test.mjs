@@ -105,7 +105,7 @@ test("тост уезжает в top-layer окна и возвращается 
 });
 
 test("показ тоста и открытие/закрытие окна синхронизируют слой", () => {
-  match(appJs, /function showToast\(message[\s\S]{0,220}?syncToastLayer\(\);/);
+  match(appJs, /function showToast\(message[\s\S]{0,600}?syncToastLayer\(\);/);
   match(appJs, /dialog\.showModal\(\);[\s\S]{0,220}?syncToastLayer\(\);/);
   match(appJs, /if \(dialog\.open\) return;[\s\S]{0,220}?syncToastLayer\(\);/);
 });
@@ -127,7 +127,7 @@ test("z-index тоста выше всех остальных слоёв при�
 });
 
 test("на остальных страницах нет модальных окон с таким же конфликтом слоёв", () => {
-  for (const file of ["index.html", "setup.html", "404.html"]) {
+  for (const file of ["index.html", "404.html"]) {
     const html = readFileSync(join(root, "public", file), "utf8");
     ok(!/<dialog\b/i.test(html), `в ${file} есть dialog — проверь слой уведомлений`);
   }

@@ -1,4 +1,4 @@
-// Pre-release read-only diagnostics must cover the live 43-table schema.
+// Pre-release read-only diagnostics must cover the live 55-table schema.
 import { test } from "node:test";
 import { deepStrictEqual, ok } from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -15,7 +15,7 @@ const expectedTables = [...listBlock.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1
 
 test("schemaHealth covers all 43 schema tables, including photos and upload staging", () => {
   deepStrictEqual(expectedTables.slice().sort(), schemaTables.slice().sort());
-  ok(expectedTables.length === 43, `ожидалось 43 таблицы, получено ${expectedTables.length}`);
+  ok(expectedTables.length === 55, `ожидалось 55 таблиц, получено ${expectedTables.length}`);
   ok(expectedTables.includes("photos"));
   ok(expectedTables.includes("photo_data_chunks"));
   ok(expectedTables.includes("photo_uploads"));

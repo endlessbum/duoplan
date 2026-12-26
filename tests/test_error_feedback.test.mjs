@@ -45,7 +45,7 @@ test("все коды аудита имеют явную подсказку и �
 
 test("неизвестный код и сетевая ошибка не получают выдуманной подсказки", () => {
   equal(api.apiErrorMessage({ status: 409, code: "SOMETHING_NEW", message: "Текст сервера" }), "Текст сервера");
-  equal(api.apiErrorMessage(new Error("TypeError")), "Что-то пошло не так, попробуйте ещё раз");
+  equal(api.apiErrorMessage(new Error("TypeError")), "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.");
   equal(api.apiErrorMessage({ code: "LAST_GOAL_ITEM" }), api.API_ERROR_HINTS.LAST_GOAL_ITEM);
 });
 

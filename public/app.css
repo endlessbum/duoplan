@@ -33,6 +33,8 @@
   --amber-bg: rgba(214, 140, 60, 0.18);
   --cherry: #a81f2e;
   --cherry-soft: rgba(168, 31, 46, 0.14);
+  /* B-3: единый тематический токен ошибок/невалидных полей. */
+  --danger: var(--cherry);
 
   /* Жидкое стекло Telegram (Light) */
   --glass-bg: rgba(255, 253, 249, 0.68);
@@ -76,6 +78,7 @@
   --amber-bg: rgba(226, 163, 92, 0.16);
   --cherry: #ef6b6b;
   --cherry-soft: rgba(239, 107, 107, 0.18);
+  --danger: var(--cherry);
   /* Тёмная тема: акценты светлые — текст на них тёмный (ink светлой темы).
      applyAccent уточняет --primary-fg под конкретную палитру. */
   --primary-fg: #292524;
@@ -3041,7 +3044,7 @@ input[type="checkbox"]:active {
 }
 .contact-phone-row input { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
 /* Введение >11 цифр обрезается маской, но поле помечается — ошибка не молчит. */
-.contact-phone-row input[data-invalid="1"] { border-color: var(--danger, #e05b5b); }
+.contact-phone-row input[data-invalid="1"] { border-color: var(--danger); }
 .contact-name-warning {
   margin: 0 0 10px;
   padding: 10px 12px;
@@ -3223,7 +3226,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--accent, #4a7dff);
+  outline: 2px solid var(--berry);
   outline-offset: 2px;
 }
 
@@ -3232,7 +3235,7 @@ textarea:focus-visible {
    (WCAG 2.2 SC 2.4.7). tabindex="-1" — программный фокус, не Tab-стоп,
    кольца не получает. */
 [tabindex]:not([tabindex="-1"]):focus-visible {
-  outline: 2px solid var(--accent, #4a7dff);
+  outline: 2px solid var(--berry);
   outline-offset: 2px;
 }
 
@@ -3262,7 +3265,7 @@ textarea:focus-visible {
   cursor: pointer;
 }
 .flo-strip-day.is-picked { outline: 2px solid var(--berry); outline-offset: 1px; }
-.flo-strip-day:focus-visible { outline: 2px solid var(--accent, #4a7dff); outline-offset: 1px; }
+.flo-strip-day:focus-visible { outline: 2px solid var(--berry); outline-offset: 1px; }
 
 /* Выбранная точка/столбец графика «по дням». */
 .flo-chart circle.is-picked, .flo-chart rect.is-picked { stroke: var(--berry); stroke-width: 1.5; }
@@ -3560,12 +3563,19 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
   }
 }
 
-/* Оригинальные фотографии дневника: показываем сохранённый файл без
-   перекодирования; размер подгоняется только адаптивно через CSS. */
-.memory-photo { margin: 10px 0 14px; }
-.memory-photo-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
-.memory-photo-img { display: block; max-width: 100%; height: auto; border-radius: 14px; }
-.memory-photo-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 13px; opacity: 0.8; }
+/* PD-PHOTOS-007: фотографии в просмотре записи — компактная сетка 2 колонки.
+   Кадрирование и уменьшение — только CSS-превью; оригинал не меняется. */
+.memory-photo-gallery { margin: 12px 0 14px; }
+.memory-photo-count { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.memory-photo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.memory-photo { min-width: 0; }
+.memory-photo-open { display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--surface-2); cursor: pointer; }
+.memory-photo-open:focus-visible { outline: 2px solid var(--berry); outline-offset: 2px; }
+.memory-photo-img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center; }
+.memory-photo-fallback { display: flex; align-items: center; justify-content: center; padding: 8px; color: var(--muted); font: inherit; font-size: 12px; line-height: 1.25; text-align: center; }
+.memory-photo > .photo-meta { display: flex; align-items: center; justify-content: center; aspect-ratio: 4 / 3; margin: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); color: var(--muted); font-size: 12px; line-height: 1.2; }
+.memory-photo .photo-status { margin: 0; padding: 6px; font-size: 11px; line-height: 1.2; }
+.memory-photo .photo-retry { width: 100%; margin-top: 6px; padding: 6px 8px; font-size: 12px; }
 .wish-photo { width: 42px; height: 42px; flex: 0 0 42px; border-radius: 10px; overflow: hidden; background: rgba(127, 127, 127, 0.12); display: flex; align-items: center; justify-content: center; }
 .wish-photo-link { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
 .wish-photo-img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center; }
@@ -3634,6 +3644,11 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
   -webkit-user-select: none;
 }
 .photo-viewer[hidden] { display: none; }
+/* B-1: при tg.requestFullscreen() Telegram рисует прозрачную шапку поверх
+   контента; используем ту же формулу, что и .top-glass-bar /.tab-header,
+   иначе кнопка «×» уезжает под шапку. Нижняя формула пока совпадает с
+   .bottom-nav / .toast: пересмотр общих отступов (B-2) — только после
+   измерений фактических inset на реальных клиентах. */
 .photo-viewer-top {
   position: relative;
   flex: 0 0 auto;
@@ -3641,11 +3656,11 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: max(8px, env(safe-area-inset-top)) 54px 8px;
+  padding: calc(max(var(--tg-content-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) + 8px) 54px 8px;
 }
 .photo-viewer-close {
   position: absolute;
-  top: max(8px, env(safe-area-inset-top));
+  top: calc(max(var(--tg-content-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) + 8px);
   left: 12px;
   width: 38px;
   height: 38px;
@@ -3695,7 +3710,7 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
   flex: 0 0 auto;
   display: flex;
   justify-content: center;
-  padding: 8px 16px calc(12px + env(safe-area-inset-bottom));
+  padding: 8px 16px calc(env(safe-area-inset-bottom, 0px) + var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px) + 12px);
 }
 .photo-viewer-save {
   min-width: 200px;
@@ -3719,8 +3734,58 @@ tr[data-action="flo-day-pick"]:hover td { background: var(--surface-2); }
 .photo-preview-item { padding: 8px 0; border-bottom: 1px solid rgba(127, 127, 127, 0.18); }
 .photo-preview img { display: block; max-width: 100%; max-height: 280px; height: auto; border-radius: 12px; object-fit: contain; }
 .photo-status { margin: 8px 0 0; font-size: 13px; min-height: 1.2em; opacity: 0.85; }
-.photo-status.is-error { color: var(--danger, #d33); opacity: 1; }
+.photo-status.is-error { color: var(--danger); opacity: 1; }
 .photo-status.is-warn { color: var(--muted, inherit); }
 .photo-download { text-decoration: none; font-size: 13px; }
 
 .photo-retry { margin-top: 10px; }
+
+/* P1.3: вложения воспоминаний (документы и видео) */
+.attachment-block { margin: 12px 0; }
+.attachment-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.memory-attachment-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.memory-attachment-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.memory-doc-open { flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; text-align: left; text-decoration: underline; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-doc-download { flex: 0 0 auto; font-size: 12px; padding: 4px 8px; }
+.memory-video-player { display: block; width: 100%; max-height: 60vh; border-radius: 12px; background: #000; }
+.memory-gallery-more { margin-top: 10px; }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tag-chip { display: inline-flex; align-items: center; max-width: 100%; padding: 2px 8px; border-radius: 999px; background: var(--berry-soft); color: var(--ink); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+
+.search-panel { display: flex; flex-direction: column; gap: 12px; }
+.search-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.search-title { margin: 0; font-size: 1.05rem; }
+.search-close { width: 36px; height: 36px; font-size: 22px; line-height: 1; }
+.search-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.search-filters { display: grid; gap: 10px; }
+.search-filter-group { display: flex; flex-direction: column; gap: 6px; }
+.search-label { font-size: 0.85rem; color: var(--muted); }
+.search-checks { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.search-check { display: inline-flex; align-items: center; gap: 5px; font-size: 0.9rem; }
+.search-snippet { margin: 8px 0 0; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+.search-snippet mark { background: var(--amber-bg); color: var(--ink); border-radius: 4px; padding: 0 2px; }
+.search-panel .field { margin-bottom: 0; }
+.search-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+.vault-card { display: flex; flex-direction: column; gap: 10px; }
+.vault-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.vault-title { margin: 0; font-size: 1.1rem; }
+.vault-error { color: var(--danger); font-size: 0.9rem; min-height: 18px; margin: 0; }
+.vault-muted { color: var(--muted); font-size: 0.9rem; margin: 4px 0; overflow-wrap: anywhere; }
+.vault-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.vault-value { flex: 1 1 auto; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.vault-password { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.05em; }
+.vault-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.vault-head .vault-actions { margin-top: 0; }
+.vault-actions label.secondary { cursor: pointer; }
+.vault-actions label.secondary input[type="file"] { display: none; }
+.vault-card .field { margin-bottom: 0; }
+.vault-entry-head { display: flex; align-items: center; justify-content: flex-start; gap: 8px; flex-wrap: wrap; padding-right: 36px; }
+.vault-recovery-key { width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; border-radius: 12px; padding: 10px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); }
+.vault-recovery { margin-top: 8px; }
+.vault-recovery summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; margin-bottom: 8px; }
+.secret-row { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 6px; }
+.secret-row-label { flex: 0 0 auto; color: var(--muted); font-size: 13px; }
+.secret-row-value { flex: 1 1 auto; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.secret-row-value.is-password { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.05em; }
+.secret-row .icon-btn { flex: 0 0 auto; }

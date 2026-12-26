@@ -22,7 +22,6 @@ const EXPECTED = [
   "pairs_after_delete_cleanup",
   "memories_after_delete_cleanup",
   "wishes_after_delete_cleanup",
-  "photos_memory_limit_before_insert",
   "movies_after_delete_cleanup",
   "movie_groups_after_delete_cleanup",
   "goals_after_delete_cleanup",
@@ -58,6 +57,12 @@ function freshDb() {
     CREATE TABLE memories (id INTEGER PRIMARY KEY, pair_id INTEGER, photo_id INTEGER);
     CREATE TABLE wishes (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE photos (id INTEGER PRIMARY KEY, pair_id INTEGER, entity_type TEXT, entity_id INTEGER);
+    CREATE TABLE photo_uploads (id TEXT PRIMARY KEY, pair_id INTEGER, expires_at INTEGER);
+    CREATE TABLE photo_upload_chunks (upload_id TEXT, chunk_index INTEGER, data BLOB);
+    CREATE TABLE memory_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, pair_id INTEGER, memory_id INTEGER);
+    CREATE TABLE memory_attachment_chunks (attachment_id INTEGER, chunk_index INTEGER, data BLOB);
+    CREATE TABLE memory_attachment_uploads (id TEXT PRIMARY KEY, pair_id INTEGER, memory_id INTEGER);
+    CREATE TABLE memory_attachment_upload_chunks (upload_id TEXT, chunk_index INTEGER, data BLOB);
   `);
   for (const trigger of TRIGGERS) db.exec(trigger.sql);
   return db;
@@ -226,6 +231,8 @@ test("triggers: pair leave and delete keep dependencies consistent", () => {
   db.exec("INSERT INTO memories(id,pair_id) VALUES(70,7)");
   db.exec("INSERT INTO photos(id,pair_id,entity_type,entity_id) VALUES(71,7,'memory',70)");
   db.exec("INSERT INTO photo_data_chunks(photo_id,chunk_index,size,data) VALUES(71,0,1,X'00')");
+  db.exec("INSERT INTO photo_uploads(id,pair_id,expires_at) VALUES('up7',7,9999999999),('up8',8,9999999999)");
+  db.exec("INSERT INTO photo_upload_chunks(upload_id,chunk_index,data) VALUES('up7',0,X'00'),('up8',0,X'00')");
   db.exec("INSERT INTO wishes(pair_id) VALUES(7)");
   db.exec("INSERT INTO daily_rolls(pair_id,day) VALUES(7,'2026-12-02')");
   db.exec("INSERT INTO quotes(pair_id) VALUES(7)");
@@ -244,6 +251,9 @@ test("triggers: pair leave and delete keep dependencies consistent", () => {
   for (const table of ["tasks", "dates", "memories", "photos", "photo_data_chunks", "wishes", "daily_rolls", "quotes", "places", "trips", "movies", "movie_ratings", "movie_groups", "movie_group_items", "goals", "goal_items", "savings", "savings_deposits", "pair_members"]) {
     equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, `${table} остался после удаления пары`);
   }
+  equal(db.prepare("SELECT COUNT(*) AS n FROM photo_uploads WHERE pair_id=7").get().n, 0, "загрузки удалённой пары остались");
+  equal(db.prepare("SELECT COUNT(*) AS n FROM photo_upload_chunks WHERE upload_id='up7'").get().n, 0, "чанки удалённой пары остались");
+  equal(db.prepare("SELECT COUNT(*) AS n FROM photo_upload_chunks WHERE upload_id='up8'").get().n, 1, "загрузки другой пары затронуты");
   const user = db.prepare("SELECT pair_id FROM users WHERE tg_id=1").get();
   equal(user.pair_id, null);
 });

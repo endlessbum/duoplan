@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { equal, throws } from "node:assert/strict";
+import { equal, ok, throws } from "node:assert/strict";
 import { test } from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -28,10 +28,11 @@ function extractBraced(declaration) {
 }
 
 const HttpError = new Function(`${extractBraced("class HttpError")}\nreturn HttpError;`)();
-const loadWishUrl = new Function("HttpError", "clean", `${extractBraced("function parseUrlString")}
+const loadWishUrl = new Function("HttpError", "clean", `${extractBraced("function decodeQueryComponent")}
+${extractBraced("function parseUrlString")}
 ${extractBraced("function wishUrl")}
-return wishUrl;`);
-const wishUrl = loadWishUrl(HttpError, value => String(value ?? "").trim());
+return { wishUrl, parseUrlString };`);
+const { wishUrl, parseUrlString } = loadWishUrl(HttpError, value => String(value ?? "").trim());
 
 test("пустая ссылка у желания допустима и означает «без ссылки»", () => {
   equal(wishUrl(""), "");
@@ -51,4 +52,31 @@ test("не-http(s) схемы отклоняются: javascript: и прочи�
 
 test("слишком длинная ссылка отклоняется", () => {
   throws(() => wishUrl("https://example.com/" + "a".repeat(2100)), (error) => error instanceof HttpError);
+});
+
+test("A-3: некорректный percent-encoding даёт 400 INVALID_URL, а не URIError/500", () => {
+  for (const url of [
+    "https://example.com/?a=%ZZ",
+    "https://example.com/?%ZZ=1",
+    "https://example.com/?a=%E0%A4%A",
+    "https://example.com/?a=%",
+    "https://example.com/?a=1&b=%2"
+  ]) {
+    equal(parseUrlString(url), null, `парсер должен мягко отклонять ${url}`);
+    throws(() => wishUrl(url), (error) =>
+      error instanceof HttpError && error.status === 400 && error.code === "INVALID_URL", url);
+  }
+});
+
+test("A-3: корректный percent-encoding, unicode, '+' и повторяющиеся параметры сохраняются", () => {
+  const parsed = parseUrlString("https://example.com/path?q=a%20b&x=1&x=2&u=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82");
+  ok(parsed);
+  equal(parsed.searchParams.get("q"), "a b");
+  equal(parsed.searchParams.get("u"), "привет");
+  // Существующий контракт: параметры хранятся в Map, повтор перезаписывает значение.
+  equal(parsed.searchParams.get("x"), "2");
+  // decodeURIComponent не превращает '+' в пробел — значение сохраняется как есть.
+  equal(parseUrlString("https://example.com/?q=a+b").searchParams.get("q"), "a+b");
+  equal(wishUrl("https://example.com/?q=a%20b&u=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"),
+    "https://example.com/?q=a%20b&u=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82");
 });

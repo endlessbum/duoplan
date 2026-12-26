@@ -11,7 +11,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const script = join(root, "scripts", "build-static.mjs");
 
 function build(source, out) {
-  execFileSync("node", [script, source, out], { cwd: root, stdio: "pipe" });
+  // process.execPath, а не "node" из PATH: вложенный процесс обязан использовать
+  // ту же версию Node, на которой запущен тест (Windows CI / локальные сборки).
+  execFileSync(process.execPath, [script, source, out], { cwd: root, stdio: "pipe" });
 }
 
 test("static build: hashed asset URLs are content-addressed and old URLs disappear", () => {

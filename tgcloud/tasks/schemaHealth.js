@@ -6,7 +6,7 @@ import { TRIGGERS, auditTriggerDefinitions } from '../lib/triggers-defs.js';
 
 export const EXPECTED_TABLES = [
   'app_meta', 'closed_codes', 'rate_limits', 'users', 'pairs', 'pair_members', 'member_stats',
-  'tasks', 'dates', 'daily_rolls', 'daily_completions', 'memories', 'photos', 'photo_data_chunks', 'photo_uploads', 'photo_upload_chunks', 'notes', 'quotes',
+  'tasks', 'dates', 'daily_rolls', 'daily_completions', 'memories', 'photos', 'photo_data_chunks', 'photo_uploads', 'photo_upload_chunks', 'memory_attachments', 'memory_attachment_chunks', 'memory_attachment_uploads', 'memory_attachment_upload_chunks', 'tags', 'task_tags', 'date_tags', 'memory_tags', 'notes', 'quotes', 'password_vaults', 'password_entries', 'document_entries', 'document_attachments',
   'wishes', 'places', 'trips', 'goals', 'goal_items', 'savings', 'savings_deposits', 'movies',
   'movie_groups', 'movie_group_items', 'movie_ratings', 'cycle_profiles', 'cycle_periods',
   'cycle_logs', 'cycle_measurements', 'cycle_meds', 'cycle_med_logs', 'health_meds',

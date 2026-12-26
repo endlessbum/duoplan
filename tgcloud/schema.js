@@ -672,3 +672,156 @@ export const telegramNotificationWidgets = table('telegram_notification_widgets'
   chatMessageUidx: uniqueIndex('idx_tg_widgets_msg').on(t.chatId, t.messageId),
   tgStatusIdx: index('idx_tg_widgets_tg').on(t.tgId, t.status, t.expiresAt),
 }));
+
+export const passwordVaults = table('password_vaults', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull(),
+  kdfAlgorithm: text('kdf_algorithm').notNull(),
+  kdfParameters: text('kdf_parameters').notNull(),
+  salt: text('salt').notNull(),
+  wrappedDek: text('wrapped_dek').notNull(),
+  wrapIv: text('wrap_iv').notNull(),
+  recoveryWrappedDek: text('recovery_wrapped_dek'),
+  recoveryIv: text('recovery_iv'),
+  formatVersion: integer('format_version').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => ({
+  ownerUidx: uniqueIndex('idx_password_vaults_owner').on(t.tgId),
+}));
+
+export const passwordEntries = table('password_entries', {
+  id: text('id').primaryKey(),
+  vaultId: integer('vault_id').notNull(),
+  tgId: integer('tg_id').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  iv: text('iv').notNull(),
+  formatVersion: integer('format_version').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => ({
+  ownerIdx: index('idx_password_entries_owner').on(t.tgId, t.id),
+  vaultIdx: index('idx_password_entries_vault').on(t.vaultId),
+}));
+
+
+export const memoryAttachments = table('memory_attachments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  pairId: integer('pair_id').notNull(),
+  ownerId: integer('owner_id').notNull(),
+  memoryId: integer('memory_id').notNull(),
+  kind: text('kind').notNull(),
+  filename: text('filename').notNull(),
+  extension: text('extension').notNull(),
+  mimeType: text('mime_type').notNull(),
+  size: integer('size').notNull(),
+  sha256: text('sha256').notNull(),
+  data: blob('data').notNull(),
+  operationId: text('operation_id'),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({
+  operationUidx: uniqueIndex('idx_memory_attachments_operation').on(t.pairId, t.operationId),
+  memoryIdx: index('idx_memory_attachments_memory').on(t.memoryId, t.id),
+  ownerIdx: index('idx_memory_attachments_owner').on(t.pairId, t.memoryId),
+}));
+
+export const memoryAttachmentChunks = table('memory_attachment_chunks', {
+  attachmentId: integer('attachment_id').notNull(),
+  chunkIndex: integer('chunk_index').notNull(),
+  size: integer('size').notNull(),
+  data: blob('data').notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.attachmentId, t.chunkIndex] }) }));
+
+export const memoryAttachmentUploads = table('memory_attachment_uploads', {
+  id: text('id').primaryKey(),
+  ownerId: integer('owner_id').notNull(),
+  pairId: integer('pair_id').notNull(),
+  memoryId: integer('memory_id').notNull(),
+  kind: text('kind').notNull(),
+  filename: text('filename').notNull(),
+  extension: text('extension').notNull(),
+  mimeType: text('mime_type').notNull(),
+  size: integer('size').notNull(),
+  chunkSize: integer('chunk_size').notNull(),
+  totalChunks: integer('total_chunks').notNull(),
+  sha256: text('sha256'),
+  operationId: text('operation_id'),
+  status: text('status').notNull().default('pending'),
+  resultAttachmentId: integer('result_attachment_id'),
+  startedAt: integer('started_at'),
+  completedAt: integer('completed_at'),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+}, (t) => ({ expiresIdx: index('idx_memory_attachment_uploads_expires').on(t.expiresAt) }));
+
+export const memoryAttachmentUploadChunks = table('memory_attachment_upload_chunks', {
+  uploadId: text('upload_id').notNull(),
+  chunkIndex: integer('chunk_index').notNull(),
+  size: integer('size').notNull(),
+  data: blob('data').notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.uploadId, t.chunkIndex] }) }));
+
+export const tags = table('tags', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  pairId: integer('pair_id').notNull(),
+  label: text('label').notNull(),
+  labelNorm: text('label_norm').notNull(),
+  createdBy: integer('created_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({ pairNormUidx: uniqueIndex('idx_tags_pair_norm').on(t.pairId, t.labelNorm) }));
+
+export const taskTags = table('task_tags', {
+  taskId: integer('task_id').notNull(),
+  tagId: integer('tag_id').notNull(),
+  pairId: integer('pair_id').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.taskId, t.tagId] }),
+  taskIdx: index('idx_task_tags_task').on(t.taskId),
+  tagIdx: index('idx_task_tags_tag').on(t.tagId),
+}));
+
+export const dateTags = table('date_tags', {
+  dateId: integer('date_id').notNull(),
+  tagId: integer('tag_id').notNull(),
+  pairId: integer('pair_id').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.dateId, t.tagId] }),
+  dateIdx: index('idx_date_tags_date').on(t.dateId),
+  tagIdx: index('idx_date_tags_tag').on(t.tagId),
+}));
+
+export const memoryTags = table('memory_tags', {
+  memoryId: integer('memory_id').notNull(),
+  tagId: integer('tag_id').notNull(),
+  pairId: integer('pair_id').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.memoryId, t.tagId] }),
+  memoryIdx: index('idx_memory_tags_memory').on(t.memoryId),
+  tagIdx: index('idx_memory_tags_tag').on(t.tagId),
+}));
+
+
+export const documentEntries = table('document_entries', {
+  id: text('id').primaryKey(),
+  vaultId: integer('vault_id').notNull(),
+  tgId: integer('tg_id').notNull(),
+  typeKey: text('type_key').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  iv: text('iv').notNull(),
+  formatVersion: integer('format_version').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => ({ ownerIdx: index('idx_document_entries_owner').on(t.tgId, t.id) }));
+
+export const documentAttachments = table('document_attachments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  documentId: text('document_id').notNull(),
+  tgId: integer('tg_id').notNull(),
+  filename: text('filename').notNull(),
+  extension: text('extension').notNull(),
+  mimeType: text('mime_type').notNull(),
+  size: integer('size').notNull(),
+  sha256: text('sha256').notNull(),
+  data: blob('data').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({ ownerIdx: index('idx_document_attachments_owner').on(t.tgId, t.documentId, t.id) }));

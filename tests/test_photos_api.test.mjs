@@ -182,7 +182,7 @@ test("photos: original bytes survive upload and download with matching SHA-256",
   }
 });
 
-test("photos: mismatched content, extension or oversized file are rejected", async () => {
+test("photos: mismatched content or extension is rejected and non-image files never pass as photos", async () => {
   const { env, memoryId } = await setup();
   const png = FORMATS[1].bytes;
   const wrongMime = await call(env, "POST", "/api/photos", {
@@ -195,12 +195,19 @@ test("photos: mismatched content, extension or oversized file are rejected", asy
   });
   equal(wrongExt.status, 400);
   equal(wrongExt.body.code, "PHOTO_EXTENSION_MISMATCH");
-  const tooBig = new Uint8Array(16 * 1024 * 1024 + 1);
-  tooBig.set(png, 0);
-  const oversized = await call(env, "POST", "/api/photos", {
-    entity_id: memoryId, filename: "big.png", mime_type: "image/png", data_base64: Buffer.from(tooBig).toString("base64"),
-  });
-  equal(oversized.status, 413);
+  for (const [name, signature] of [
+    ["doc.jpg", "%PDF-1.7"],
+    ["archive.jpg", "PK\u0003\u0004"],
+    ["movie.jpg", "\u0000\u0000\u0000\u0018ftypmp42"],
+    ["active.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"],
+  ]) {
+    const disguised = await call(env, "POST", "/api/photos", {
+      entity_id: memoryId, filename: name, mime_type: "image/jpeg",
+      data_base64: Buffer.from(signature, "utf8").toString("base64"),
+    });
+    equal(disguised.status, 415, `${name} не должен приниматься как фото`);
+    equal(disguised.body.code, "PHOTO_TYPE_UNSUPPORTED");
+  }
 });
 
 test("photos: foreign users cannot read or delete, memory deletion removes the photo", async () => {

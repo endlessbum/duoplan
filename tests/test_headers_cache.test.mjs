@@ -69,8 +69,15 @@ test("глобальные защитные заголовки заданы и �
   ok((headerFor("/app", "Permissions-Policy") || "").includes("camera=()"));
 });
 
+test("A-5: устаревший setup-экран не входит в public и dist", () => {
+  for (const file of ["setup.html", "setup.js", "setup.css"]) {
+    equal(existsSync(join(root, "public", file)), false, `public/${file} всё ещё публикуется`);
+    equal(existsSync(join(root, "dist", file)), false, `dist/${file} всё ещё в сборке`);
+  }
+});
+
 test("HTML, /app и неверсионированные файлы не кэшируются, версионированные ассеты — кэшируются", () => {
-  for (const path of ["/", "/index.html", "/app", "/app.html", "/setup.css", "/setup.js", "/demo.js"]) {
+  for (const path of ["/", "/index.html", "/app", "/app.html", "/demo.js"]) {
     equal(headerFor(path, "Cache-Control"), "no-cache", path);
   }
   for (const asset of ["/assets/app.0123456789ab.js", "/assets/app.0123456789ab.css", "/assets/nav.0123456789ab.js", "/assets/zoom-guard.0123456789ab.js"]) {

@@ -97,8 +97,8 @@ test("photo UI: base64 validation covers length, alphabet and padding before sen
   ok(app.includes("function validPhotoBase64(value, expectedLength)"), "нет клиентской проверки Base64");
   ok(app.includes("data.length % 4 !== 0"), "не проверяется кратность четырём");
   ok(app.includes("/^[A-Za-z0-9+/]*={0,2}$/"), "не проверяется алфавит и padding");
-  ok(app.includes("Math.ceil(Number(item.size) / 3) * 4"), "не проверяется ожидаемая длина всего Base64");
-  ok(app.includes("const chunkData = item.dataBase64.slice(offset, offset + chunkSize);"), "границы частей не проверяются явно");
+  ok(app.includes("Math.ceil(size / 3) * 4"), "не проверяется ожидаемая длина всего Base64");
+  ok(app.includes("item.file.slice(start, end)") && app.includes("validPhotoBase64(chunkData, expectedLength)"), "границы частей не проверяются явно");
 });
 
 test("photo UI: request code is appended only when the server message has none", () => {
@@ -125,7 +125,7 @@ test("photo view: original is fetched in small chunks, verified and shown via Bl
   ok(app.includes("URL.revokeObjectURL(url)"), "Blob URL не освобождается");
   ok(hydrate.includes("data-photo-download-retry"), "нет повторной попытки получения");
   const render = functionSource(app, "renderMemoryPhoto");
-  ok(render.includes("Сохранить в галерею"), "нет кнопки сохранения в галерею");
+  ok(!render.includes("data-save-photo") && !render.includes("Сохранить в галерею"), "в плитке воспоминания осталась inline-кнопка сохранения");
   ok(app.includes("savePhotoEntryToDevice") && app.includes("navigator.share"), "сохранение в галерею не использует системный лист");
   ok(!render.includes("photoSizeLabel") && !render.includes("Фотография загружена"), "метаданные или статус остались под фото");
   ok(!hydrate.includes("data:${meta.mime_type};base64"), "старый Data URL-путь остался");
@@ -155,20 +155,68 @@ test("photo view: loaded original is cached for the app session and cache is bou
   ok(app.includes("dropCachedPhoto(Number(p.photoId))"), "замена фото не очищает старый кэш");
 });
 
-test("photo view: image is rendered after title/description and only download button remains under it", () => {
+test("photo view: memory gallery renders after title/body in one container with compact tiles", () => {
   const app = read("public/app.js");
   const start = app.indexOf('action === "open-memory"');
-  const block = app.slice(start, start + 900);
+  const block = app.slice(start, app.indexOf('} else if (action === "open-note")', start));
   const titleAt = block.indexOf("memory-view-title");
   const bodyAt = block.indexOf("memory-view-body");
-  const photoAt = block.indexOf("data-memory-photo");
-  ok(titleAt > -1 && bodyAt > -1 && photoAt > -1, "структура просмотра записи не найдена");
-  ok(titleAt < bodyAt && bodyAt < photoAt, "фото должно идти после названия и описания");
+  const galleryAt = block.indexOf("data-memory-gallery");
+  ok(titleAt > -1 && bodyAt > -1 && galleryAt > -1, "структура просмотра записи не найдена");
+  ok(titleAt < bodyAt && bodyAt < galleryAt, "галерея должна идти после названия и описания");
+  ok(block.includes("/attachments?limit=24"), "галерея должна брать cursor-манифест вложений");
+  const gallery = functionSource(app, "memoryGalleryHtml");
+  ok(gallery.includes("memory-photo-gallery") && gallery.includes("memory-photo-grid"), "нет общего контейнера галереи");
+  ok(gallery.includes('data-memory-photo="${Number(entry.id)}"'), "плитки не получают ID фотографии");
+  ok(block.includes("hydrateMemoryPhoto(container, photoId, {") && block.includes("gallery: true"), "галерея не передаёт режим плитки при гидратации");
+  ok(gallery.includes("attachmentFileRowHtml") && app.includes("data-attachment-download"), "вложения-файлы не выводятся");
+  ok(!block.includes("data-save-photo") && !block.includes("data-save-fallback") && !block.includes("photo-download"), "в галерее осталось inline-сохранение");
   const render = functionSource(app, "renderMemoryPhoto");
-  ok(render.includes(">Сохранить в галерею</button>"), "кнопка сохранения в галерею потеряна");
-  ok(!render.includes("photoSizeLabel") && !render.includes("Фотография загружена"), "метаданные или статус не удалены");
-  const metaBlock = render.slice(render.indexOf('<div class="memory-photo-meta">'), render.indexOf("</div>", render.indexOf('<div class="memory-photo-meta">')));
-  ok(metaBlock.includes("memory-photo-meta") && !metaBlock.includes("<span>"), "под фото остались лишние метаданные");
+  ok(render.includes("memory-photo-open") && render.includes("memory-photo-img"), "плитка не строится в renderMemoryPhoto");
+  ok(render.includes("openPhotoViewer(ids, index, entry)"), "плитка не открывает выбранное фото с полным списком");
+  ok(!render.includes("Сохранить в галерею") && !render.includes("data-save-photo") && !render.includes("memory-photo-meta"), "в плитке осталась кнопка или метаданные сохранения");
+});
+
+test("photo view: saving exists only in fullscreen viewer and targets the current photo", () => {
+  const app = read("public/app.js");
+  const viewer = functionSource(app, "ensurePhotoViewerEl");
+  ok(viewer.includes("data-viewer-save"), "в просмотрщике нет кнопки сохранения");
+  ok(viewer.includes("photoViewerState?.entry") && viewer.includes("savePhotoEntryToDevice"), "кнопка просмотрщика сохраняет не текущее фото");
+  ok(viewer.includes("disabled"), "кнопка сохранения должна быть неактивна до загрузки фото");
+  const saveLabels = [...app.matchAll(/Сохранить в галерею/g)].length;
+  ok(saveLabels === 1, `кнопка сохранения должна быть ровно одна, найдено ${saveLabels}`);
+  ok(!app.includes("data-save-photo") && !app.includes("data-save-fallback"), "остались inline-кнопки сохранения");
+});
+
+test("photo view: gallery fallback and download errors keep retry but never inline save", () => {
+  const app = read("public/app.js");
+  const fallback = functionSource(app, "showPhotoDisplayFallback");
+  const openStart = fallback.indexOf("options.onOpen");
+  ok(openStart > -1, "fallback плитки не открывает просмотрщик");
+  const openBranch = fallback.slice(openStart, fallback.indexOf("if (compact)", openStart));
+  ok(openBranch.includes("memory-photo-open") && !openBranch.includes("savePhotoEntryToDevice"), "fallback плитки не должен сохранять файл");
+  ok(fallback.includes("compact") && fallback.includes("savePhotoEntryToDevice(entry)"), "compact-fallback для фото желаний сломан");
+  ok(!fallback.includes("data-save-fallback"), "устаревшая кнопка fallback-сохранения осталась");
+  const render = functionSource(app, "renderMemoryPhoto");
+  ok(render.includes("onOpen: open"), "плитка не передаёт действие открытия в fallback");
+  const hydrate = functionSource(app, "hydrateMemoryPhoto");
+  ok(hydrate.includes("options.gallery") && hydrate.includes('class="secondary photo-retry"') && hydrate.includes("data-photo-download-retry"), "в плитке нет действия повторной загрузки");
+  ok(hydrate.includes('data-photo-download-retry="${Number(photoId)}"') && hydrate.includes("hydrateMemoryPhoto(container, photoId, options)"), "повтор загрузки в плитке не работает");
+});
+
+test("photo view: gallery grid CSS is compact, themed and crops previews only", () => {
+  const css = read("public/app.css");
+  const grid = css.match(/\.memory-photo-grid\s*\{[^}]*\}/)?.[0] || "";
+  const open = css.match(/\.memory-photo-open\s*\{[^}]*\}/)?.[0] || "";
+  const img = css.match(/\.memory-photo-img\s*\{[^}]*\}/)?.[0] || "";
+  ok(grid.includes("display: grid") && grid.includes("repeat(2, minmax(0, 1fr))"), "сетка галереи не двухколоночная");
+  ok(open.includes("aspect-ratio: 4 / 3"), "плитки не единой геометрии");
+  ok(open.includes("var(--surface-2)") && open.includes("var(--line)"), "плитки не используют токены темы");
+  ok(img.includes("object-fit: cover") && img.includes("object-position: center"), "превью плитки не кадрируется");
+  ok(!css.includes(".memory-photo-meta"), "устаревшие стили подписи сохранения остались");
+  ok(!css.includes("max-width: 100%; height: auto; border-radius: 14px"), "старый полноширинный список фото остался");
+  const viewerImg = css.match(/\.photo-viewer-img\s*\{[^}]*\}/)?.[0] || "";
+  ok(viewerImg.includes("object-fit: contain"), "полноэкранное фото должно оставаться целым");
 });
 
 test("photo transfer: upload and download use limited parallelism", () => {
@@ -179,18 +227,39 @@ test("photo transfer: upload and download use limited parallelism", () => {
   ok(hydrate.includes("const downloadParallel = 8") && hydrate.includes("Promise.all(jobs.map"), "получение частей не распараллелено");
 });
 
-test("photo UI: memory supports up to five photos, percent progress and gallery save", () => {
+test("photo UI: memory has no product quota on count or size, percent progress and gallery save", () => {
   const app = read("public/app.js");
   const css = read("public/app.css");
-  ok(app.includes('createPhotoContext({ entityType: "memory", maxPhotos: 5'), "лимит пяти фото не задан");
-  ok(app.includes("maxPhotos > 1 ? \" multiple\""), "выбор нескольких файлов не включён");
+  ok(app.includes('createPhotoContext({ entityType: "memory" })'), "контекст памяти должен создаваться без лимита фото");
+  ok(!app.includes("maxPhotos") && !app.includes("PHOTO_MAX_BYTES"), "в клиенте не должно оставаться продуктовых квот");
+  ok(app.includes('multiple ? " multiple" : ""'), "выбор нескольких файлов не включён");
   ok(app.includes('data-photo-action="remove-existing"'), "нельзя удалить существующее фото");
   ok(app.includes("Загрузка фотографии… ${value}%"), "загрузка не показывает проценты");
   ok(app.includes("progress(`${Math.round((batchStart / totalChunks) * 100)}%`);"), "скачивание не показывает проценты");
-  ok(app.includes("MEMORY_PHOTO_CACHE_MAX_ENTRIES = 24") && app.includes("MEMORY_PHOTO_CACHE_MAX_BYTES = 48 * 1024 * 1024"), "кэш должен быть ограничен разумным объёмом");
+  ok(app.includes("MEMORY_PHOTO_CACHE_MAX_ENTRIES = 24") && app.includes("MEMORY_PHOTO_CACHE_MAX_BYTES = 48 * 1024 * 1024"), "временный кэш должен быть ограничен разумным объёмом");
   ok(app.includes("savePhotoEntryToDevice") && app.includes("navigator.canShare?.({ files: [file] })"), "сохранение в галерею не использует файловый share");
   ok(app.includes('multiple'), "нет множественного выбора");
   ok(css.includes(".photo-preview-item"), "нет стилей списка выбранных фото");
+});
+
+test("G-1: memory cache owns no object URL, so eviction cannot revoke visible photos", () => {
+  const app = read("public/app.js");
+  const drop = functionSource(app, "dropCachedPhoto");
+  const cache = functionSource(app, "cacheMemoryPhoto");
+  ok(!drop.includes("revokeObjectURL") && !drop.includes("entry.url"), "вытеснение кэша не должно отзывать URL видимых элементов");
+  ok(!cache.includes("createObjectURL") && !cache.includes("url:"), "кэш не должен хранить общий object URL");
+  ok(app.includes("const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob)"), "каждый потребитель создаёт собственный URL");
+  ok(app.includes("revokeContainerPhotoUrl(container)") && app.includes("revokePhotoUrlsWithin(dialogFields)"), "URL освобождаются вместе с DOM-владельцем");
+});
+
+test("photo UI: gallery hydrates tiles lazily and uploads chunks from file slices", () => {
+  const app = read("public/app.js");
+  const start = app.indexOf('action === "open-memory"');
+  const block = app.slice(start, app.indexOf('} else if (action === "open-note")', start));
+  ok(block.includes("hydratePhotoWhenVisible(container, () => hydrateMemoryPhoto(container, photoId, {"), "плитки галереи должны грузиться лениво");
+  const upload = functionSource(app, "uploadPhotoItem");
+  ok(upload.includes("await readFileAsBase64(item.file.slice(start, end))"), "чанки должны читаться из среза файла, а не из общей base64-строки");
+  ok(upload.includes("PHOTO_DIRECT_BASE64_LIMIT") && upload.includes("PHOTO_DIRECT_BASE64_SAFE_LIMIT"), "прямой путь остаётся только для малого payload");
 });
 
 test("photo view: full-screen viewer centers the photo, swipes both ways and closes on Back/left edge", () => {
@@ -219,4 +288,30 @@ test("photo previews: wish square is 4x smaller and memory stack hints at extra 
   ok(memory.includes("memory-photo-stack") && memory.includes("memory-photo-stack__layer"), "превью воспоминания не рисует заглушки");
   ok(memory.includes("data-memory-preview-photo") && app.includes("hydrateMemoryPreviews"), "первое фото воспоминания не гидратируется");
   ok(app.includes('data-action="open-photo-viewer"') && app.includes("data-photo-ids"), "превью не открывает полноэкранный просмотр");
+});
+
+test("B-1: fullscreen photo viewer uses Telegram safe-area insets consistently with the app shell", () => {
+  const css = read("public/app.css");
+  const top = css.match(/\.photo-viewer-top\s*\{[^}]*\}/)?.[0] || "";
+  const close = css.match(/\.photo-viewer-close\s*\{[^}]*\}/)?.[0] || "";
+  const bottom = css.match(/\.photo-viewer-bottom\s*\{[^}]*\}/)?.[0] || "";
+  ok(top.includes("--tg-content-safe-area-inset-top") && top.includes("env(safe-area-inset-top"),
+    "верхняя зона просмотра не учитывает content safe area Telegram");
+  ok(close.includes("--tg-content-safe-area-inset-top") && close.includes("env(safe-area-inset-top"),
+    "кнопка закрытия не учитывает content safe area Telegram");
+  ok(bottom.includes("--tg-safe-area-inset-bottom") && bottom.includes("--tg-content-safe-area-inset-bottom") && bottom.includes("env(safe-area-inset-bottom, 0px)"),
+    "нижняя панель просмотра не совпадает с формулой нижней навигации");
+});
+
+test("B-3: error and focus states use theme-aware CSS tokens", () => {
+  const css = read("public/app.css");
+  const light = css.match(/:root \{([\s\S]*?)\n\}/)?.[1] || "";
+  const dark = css.match(/:root\[data-theme="dark"\] \{([\s\S]*?)\n\}/)?.[1] || "";
+  ok(light.includes("--danger: var(--cherry)") && dark.includes("--danger: var(--cherry)"),
+    "--danger должен быть определён в обеих темах через --cherry");
+  ok(!css.includes("var(--danger,"), "остался хардкод-fallback для --danger");
+  ok(!css.includes("var(--accent, #4a7dff)"), "фокусные рамки не привязаны к акценту приложения");
+  ok(css.includes(".photo-status.is-error { color: var(--danger);"));
+  ok(css.includes('.contact-phone-row input[data-invalid="1"] { border-color: var(--danger);'));
+  ok(css.includes("outline: 2px solid var(--berry);"));
 });

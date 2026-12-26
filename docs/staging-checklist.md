@@ -23,8 +23,8 @@ Serverless. Production-бот, production-база и production-секреты 
    `npx tgcloud run tasks/installTriggers '{}'`,
    `npx tgcloud run tasks/verifyTriggers '{}'`.
 9. Выполнить read-only диагностику:
-   `npx tgcloud run tasks/schemaHealth '{}'`. Ожидаемо `ok: true`, 40 таблиц,
-   17 триггеров.
+   `npx tgcloud run tasks/schemaHealth '{}'`. Ожидаемо `ok: true`, 43 таблицы,
+   18 триггеров.
 
 ## 2. Авторизация
 
@@ -61,8 +61,9 @@ Serverless. Production-бот, production-база и production-секреты 
 - проверить BLOB в `photos.data` через read-only запрос;
 - проверить, что чужой пользователь получает 404;
 - проверить удаление фото вместе с записью дневника;
-- проверить отказ при превышении 16 МБ и лимит HTTP body 24 МБ на тестовой
-  базе, без стресс-теста production;
+- проверить чанковую загрузку крупного файла (больше прежних 16 МБ) и более
+  пяти фото в одном воспоминании, а также технический лимит HTTP body 24 МБ на
+  тестовой базе, без стресс-теста production;
 - зафиксировать, что предпросмотр HEIC/HEIF зависит от WebView, а скачивание
   оригинала доступно всегда.
 

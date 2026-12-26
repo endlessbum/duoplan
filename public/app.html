@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7f3ed">
   <title>DuoPlan — Наше пространство</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/app.css?v=2026.12.26.1">
+  <link rel="stylesheet" href="/app.css?v=2026.12.26.20">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -20,6 +20,9 @@
             <path d="M10 3.5v5.2L6.8 12.6c-.4.8.2 1.7 1.1 1.7h8.2c.9 0 1.5-.9 1.1-1.7L14 8.7V3.5"/>
             <path d="M12 14.5v6.2"/>
           </svg>
+        </button>
+        <button id="search-button" class="glass-btn glass-icon-btn" type="button" aria-label="Поиск по дневнику" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
         </button>
         <!-- Скрыта до загрузки состояния: в момент «Открываем ваше пространство…»
              кнопку аватаров не показываем, syncTopControls() покажет её с данными. -->
@@ -166,9 +169,9 @@
        переносит его внутрь окна, иначе top-layer с блюром перекрыл бы
        уведомление (например, «Номер скопирован» из окна контакта). -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/zoom-guard.js?v=2026.12.26.1" defer></script>
-  <script src="/nav.js?v=2026.12.26.1" defer></script>
-  <script src="/app.js?v=2026.12.26.1" defer></script>
+  <script src="/zoom-guard.js?v=2026.12.26.20" defer></script>
+  <script src="/nav.js?v=2026.12.26.20" defer></script>
+  <script src="/app.js?v=2026.12.26.20" defer></script>
 </body>
 </html>
 

@@ -173,24 +173,24 @@ test("finish: an upload interrupted by an unexpected DB error can be retried", a
   equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos").get().n), 1);
 });
 
-test("memory photo limit: DB trigger holds even when two uploads race for the last slot", async () => {
+test("memory photo storage is unlimited: concurrent uploads all succeed beyond the old cap", async () => {
   const { db, env, memoryId } = await setup();
   for (let i = 0; i < 4; i += 1) {
     const uploaded = await uploadDirect(env, "memory", memoryId);
     equal(uploaded.status, 200, JSON.stringify(uploaded.body));
   }
-  const [left, right] = await Promise.all([
+  const [left, right, third] = await Promise.all([
+    uploadDirect(env, "memory", memoryId),
     uploadDirect(env, "memory", memoryId),
     uploadDirect(env, "memory", memoryId)
   ]);
-  const statuses = [left.status, right.status].sort();
-  deepStrictEqual(statuses, [200, 409]);
-  const rejected = left.status === 409 ? left : right;
-  equal(rejected.body.code, "PHOTO_LIMIT_REACHED");
-  equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?").get(memoryId).n), 5);
+  for (const response of [left, right, third]) equal(response.status, 200, JSON.stringify(response.body));
+  equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?").get(memoryId).n), 7);
   const state = await call(env, "GET", "/api/state");
   const memory = state.body.memories.find((row) => Number(row.id) === Number(memoryId));
   equal(memory.photo_ids.length, 5);
+  equal(Number(memory.photo_count), 7);
+  ok(!db._db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='photos_memory_limit_before_insert'").get(), "старый триггер лимита не должен устанавливаться");
 });
 
 test("wish replacement race leaves exactly one attached photo and no orphan chunks", async () => {
@@ -213,6 +213,80 @@ test("wish replacement race leaves exactly one attached photo and no orphan chun
   equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos").get().n), 1);
   equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='wish' AND entity_id=?").get(wishId).n), 1);
   equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photo_data_chunks").get().n), 0);
+});
+
+test("A-3: malformed percent-encoding in wish URL returns 400 INVALID_URL", async () => {
+  const { env } = await setup();
+  const bad = await call(env, "POST", "/api/wishes", { body: "Подарок", url: "https://example.com/?a=%ZZ" });
+  equal(bad.status, 400);
+  equal(bad.body.code, "INVALID_URL");
+  const good = await call(env, "POST", "/api/wishes", { body: "Подарок", url: "https://example.com/?q=a%20b" });
+  equal(good.status, 200);
+});
+
+test("A-4: concurrent chunked wish replacement stores the winner id in result_photo_id for both uploads", async () => {
+  const { db, env, wishId } = await setup();
+  const firstBytes = jpegBytes(700_000);
+  const secondBytes = jpegBytes(900_000);
+  const [firstUpload, secondUpload] = await Promise.all([
+    prepareChunked(env, "wish", wishId, firstBytes),
+    prepareChunked(env, "wish", wishId, secondBytes)
+  ]);
+  const [first, second] = await Promise.all([
+    call(env, "POST", "/api/photos/upload/finish", { upload_id: firstUpload.upload_id }),
+    call(env, "POST", "/api/photos/upload/finish", { upload_id: secondUpload.upload_id })
+  ]);
+  equal(first.status, 200, JSON.stringify(first.body));
+  equal(second.status, 200, JSON.stringify(second.body));
+  const attached = Number(db._db.prepare("SELECT photo_id FROM wishes WHERE id=?").get(wishId).photo_id);
+  ok(attached > 0);
+  equal(Number(first.body.photo.id), attached);
+  equal(Number(second.body.photo.id), attached);
+  for (const upload of [firstUpload, secondUpload]) {
+    const row = db._db.prepare("SELECT result_photo_id FROM photo_uploads WHERE id=?").get(upload.upload_id);
+    equal(Number(row.result_photo_id), attached, "result_photo_id должен указывать на существующее победившее фото");
+    const replay = await call(env, "POST", "/api/photos/upload/finish", { upload_id: upload.upload_id });
+    equal(replay.status, 200);
+    equal(Number(replay.body.photo?.id), attached, "повторный finish возвращает то же фото");
+  }
+});
+
+test("A-4: deleting the winning wish photo just before the completion UPDATE leaves no stale result_photo_id", async () => {
+  const { db, env, wishId } = await setup();
+  const upload = await prepareChunked(env, "wish", wishId, jpegBytes(700_000));
+  const originalPrepare = env.DB.prepare.bind(env.DB);
+  let removed = false;
+  env.DB.prepare = (sql) => {
+    const stmt = originalPrepare(sql);
+    // Удаляем победившее фото непосредственно перед завершающим UPDATE:
+    // атомарный CASE WHEN EXISTS должен записать NULL вместо мёртвого ID.
+    if (/^UPDATE photo_uploads SET status='completed'/i.test(sql)) {
+      const originalBind = stmt.bind.bind(stmt);
+      stmt.bind = (...args) => {
+        const bound = originalBind(...args);
+        const originalFirst = bound.first.bind(bound);
+        bound.first = async () => {
+          if (!removed) {
+            removed = true;
+            const photoId = Number(db._db.prepare("SELECT photo_id FROM wishes WHERE id=?").get(wishId).photo_id);
+            db._db.prepare("DELETE FROM photos WHERE id=?").run(photoId);
+            db._db.prepare("UPDATE wishes SET photo_id=NULL WHERE id=?").run(wishId);
+          }
+          return originalFirst();
+        };
+        return bound;
+      };
+    }
+    return stmt;
+  };
+  const finished = await call(env, "POST", "/api/photos/upload/finish", { upload_id: upload.upload_id });
+  equal(finished.status, 200, JSON.stringify(finished.body));
+  equal(finished.body.photo, null, "первичный ответ не показывает удалённое фото");
+  const row = db._db.prepare("SELECT result_photo_id FROM photo_uploads WHERE id=?").get(upload.upload_id);
+  equal(row.result_photo_id, null, "не сохраняем ID удалённой строки");
+  const replay = await call(env, "POST", "/api/photos/upload/finish", { upload_id: upload.upload_id });
+  equal(replay.status, 200);
+  equal(replay.body.photo, null, "повторный ответ не показывает удалённое фото");
 });
 
 test("wish replacement with a large original cleans up losing chunks", async () => {
@@ -325,14 +399,13 @@ test("upload limit: the maximum allowed 16 MB original round-trips byte-for-byte
   equal(finished.body.photo.sha256, sha256);
 });
 
-test("upload limit: a 16 MB + 1 byte original is rejected before saving", async () => {
-  const { db, env, memoryId } = await setup();
+test("upload limit: a 16 MB + 1 byte original is accepted through chunked transport", async () => {
+  const { env, memoryId } = await setup();
   const bytes = jpegBytes(16 * 1024 * 1024 + 1);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const init = await call(env, "POST", "/api/photos/upload/init", {
-    entity_type: "memory", entity_id: memoryId, filename: "huge.jpg", mime_type: "image/jpeg", size: bytes.length, sha256
-  });
-  equal(init.status, 413);
-  equal(init.body.code, "PHOTO_TOO_LARGE");
-  equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos").get().n), 0);
+  const upload = await prepareChunked(env, "memory", memoryId, bytes);
+  const finished = await call(env, "POST", "/api/photos/upload/finish", { upload_id: upload.upload_id });
+  equal(finished.status, 200, JSON.stringify(finished.body));
+  equal(finished.body.photo.size, bytes.length);
+  equal(finished.body.photo.sha256, sha256);
 });

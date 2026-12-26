@@ -1,4 +1,5 @@
-// PD-PHOTOS-003: воспоминание хранит до 5 оригиналов, а state отдаёт их список.
+// Unlimited attachment storage: воспоминание хранит все оригиналы без квоты,
+// а state отдаёт их полный упорядоченный список.
 import { test } from "node:test";
 import { deepStrictEqual, equal, ok } from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -68,32 +69,37 @@ async function upload(env, memoryId, suffix = "") {
   });
 }
 
-test("memory photos: five originals are stored and returned in order", async () => {
+test("memory photos: more than five originals are stored and returned in order", async () => {
   const { env, memoryId } = await setup();
   const ids = [];
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     const uploaded = await upload(env, memoryId, String(i));
     equal(uploaded.status, 200, JSON.stringify(uploaded.body));
     ids.push(uploaded.body.photo.id);
   }
   const state = await call(env, "GET", "/api/state");
   const memory = state.body.memories.find((row) => Number(row.id) === Number(memoryId));
-  deepStrictEqual(memory.photo_ids, ids);
+  deepStrictEqual(memory.photo_ids, ids.slice(0, 5));
+  equal(Number(memory.photo_count), ids.length);
   equal(Number(memory.photo_id), ids[0]);
-  const sixth = await upload(env, memoryId, "6");
-  equal(sixth.status, 409);
-  equal(sixth.body.code, "PHOTO_LIMIT_REACHED");
+  const manifest = await call(env, "GET", `/api/memories/${memoryId}/attachments?limit=5`);
+  equal(manifest.status, 200);
+  equal(manifest.body.total, ids.length);
+  deepStrictEqual(manifest.body.items.map((entry) => Number(entry.id)), ids.slice(0, 5));
+  const rest = await call(env, "GET", `/api/memories/${memoryId}/attachments?limit=5&cursor=${encodeURIComponent(manifest.body.next_cursor)}`);
+  deepStrictEqual(rest.body.items.map((entry) => Number(entry.id)), ids.slice(5));
 });
 
-test("memory photos: upload init rejects the sixth photo before sending chunks", async () => {
+test("memory photos: upload init accepts the sixth photo without a product quota", async () => {
   const { env, memoryId } = await setup();
   for (let i = 0; i < 5; i += 1) equal((await upload(env, memoryId, String(i))).status, 200);
   const init = await call(env, "POST", "/api/photos/upload/init", {
     entity_type: "memory", entity_id: memoryId, filename: "six.jpg", mime_type: "image/jpeg",
     size: photoBytes.length, sha256: "0".repeat(64)
   });
-  equal(init.status, 409);
-  equal(init.body.code, "PHOTO_LIMIT_REACHED");
+  equal(init.status, 200, JSON.stringify(init.body));
+  ok(init.body.upload_id);
+  equal(init.body.max_file_bytes, undefined, "сервер не должен объявлять продуктовый лимит размера");
 });
 
 test("memory photos: deleting one keeps the rest and repairs the legacy photo_id", async () => {
