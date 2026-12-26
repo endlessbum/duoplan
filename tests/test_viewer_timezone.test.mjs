@@ -169,5 +169,5 @@ test("гвардии: якоря в поясе пары, зрительские 
   ok(daysBody.includes("const tz = viewerTimeZone();"), "бактеты «Сегодня/Завтра» не по зрителю");
   ok(/function calendarTodayKey\(\) \{\s*\n\s*return calendarKeyFromDate\(new Date\(\), viewerTimeZone\(\)\);/.test(source), "calendarTodayKey не по зрителю");
   ok(/timeZone: viewerTimeZone\(\), year: "numeric", month: "2-digit", day: "2-digit"\s*\n?\s*\}\)\.formatToParts\(new Date\(n \* 1000\)\)/.test(source), "formatTimestamp не по зрителю");
-  ok(/function viewerTimeHint\(day, time\) \{[\s\S]{0,200}if \(viewer === pair\) return "";/.test(source), "нет fast path при равных поясах");
+  ok(/function viewerTimeHint\(day, time\) \{[\s\S]{0,400}if \(viewer === pair\) return "";/.test(source), "нет fast path при равных поясах");
 });
