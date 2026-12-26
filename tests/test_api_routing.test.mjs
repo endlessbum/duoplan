@@ -158,3 +158,26 @@ test("свежая пара без партнёра не заморожена (a
   }
   ok(!(caught && caught.code === "PARTNER_ABSENT"), "гейт не должен срабатывать на новой паре");
 });
+
+test("ожидающее пространство: личные журналы не заморожены (заметки, здоровье, Фло)", async () => {
+  for (const path of ["/api/notes", "/api/health/med", "/api/cycle/log"]) {
+    const { api, env, request } = makeEnv({ pair: { id: 1, awaiting_return: 1 }, body: {} });
+    let caught = null;
+    try {
+      await api(request, env, new URL(`https://duoplan.test${path}`));
+    } catch (error) {
+      caught = error;
+    }
+    ok(!(caught && caught.code === "PARTNER_ABSENT"), `${path}: личный журнал не должен замораживаться при awaiting_return`);
+  }
+});
+
+test("ожидающее пространство: парные маршруты по-прежнему заморожены", async () => {
+  for (const path of ["/api/memories", "/api/wishes", "/api/savings"]) {
+    const { api, env, request } = makeEnv({ pair: { id: 1, awaiting_return: 1 }, body: {} });
+    await rejects(
+      api(request, env, new URL(`https://duoplan.test${path}`)),
+      error => error.status === 403 && error.code === "PARTNER_ABSENT",
+    );
+  }
+});

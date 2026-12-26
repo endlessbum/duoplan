@@ -114,9 +114,13 @@ test("версии не опережают текущую дату и схема
   ok(compare(schemaParts, today) <= 0, `DB_SCHEMA_VERSION ${schema} в будущем`);
   ok(compare(appParts, today) <= 0, `APP_VERSION ${app} в будущем`);
   ok(compare(schemaParts, appParts) <= 0, "версия схемы новее версии приложения");
-  // Версии схемы и приложения совпадают на релизе (текущая версия — 2026.12.25.1).
-  deepStrictEqual(schema, "2026.12.25.2", "версия схемы обновлена");
-  deepStrictEqual(app, "2026.12.25.2", "версия приложения обновлена");
+  // Версии схемы и приложения совпадают на релизе и совпадают с README:
+  // значения не хардкодятся в тесте, чтобы релиз не требовал правки теста.
+  deepStrictEqual(schema, app, "версия схемы и приложения должны совпадать");
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const readmeVersion = readme.match(/Текущая версия — `([^`]+)`/)?.[1];
+  ok(readmeVersion, "в README не найдена строка текущей версии");
+  deepStrictEqual(app, readmeVersion, "версия в README должна совпадать с APP_VERSION");
 });
 
 // Резерв кода на этапе гейта: зарезервированный код открывает приватный бот

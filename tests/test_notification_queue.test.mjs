@@ -127,3 +127,19 @@ test("курсор мимо максимального id (удалённые п
 test("пустой список пар даёт пустую страницу", () => {
   deepStrictEqual(queuePage([], 0), []);
 });
+
+test("sendDigests: курсор двигается за фактически обработанной парой, а не за всей страницей", () => {
+  // Аудит 2026-12-26 (P1-7): раньше курсор записывался на последний id
+  // страницы ДО рассылки, и при исчерпании бюджета оставшиеся пары страницы
+  // ждали полного круга. Теперь очередь берёт по одной паре и пишет курсор
+  // только после её обработки.
+  ok(source.includes("async function writeNotificationCursor"), "нет пошаговой записи курсора");
+  ok(source.includes("queuePage(sorted, cursor, 1)"), "очередь должна брать по одной паре за шаг");
+  ok(!source.includes("nextNotificationQueue"), "старый bulk-курсор должен быть удалён");
+  const sendStart = source.indexOf("async function sendDigests");
+  const sendEnd = source.indexOf("\n}\n", sendStart);
+  const sendBody = source.slice(sendStart, sendEnd);
+  const processIdx = sendBody.indexOf("await processPairNotifications(env, next, stamp, budget)");
+  const writeIdx = sendBody.indexOf("await writeNotificationCursor(env, cursor)");
+  ok(processIdx > 0 && writeIdx > processIdx, "курсор пишется после обработки пары");
+});

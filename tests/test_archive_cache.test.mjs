@@ -33,6 +33,12 @@ function extractBraced(declaration) {
   throw new Error(`незакрытый блок: ${declaration}`);
 }
 
+function extractLine(prefix) {
+  const start = source.indexOf(prefix);
+  if (start === -1) throw new Error(`${prefix} не найдено`);
+  return source.slice(start, source.indexOf("\n", start));
+}
+
 const load = new Function(
   "request", "render", "STATE_RECENT_LIMIT", "STATE_ACTIVE_LIMIT", "ARCHIVE_PAGE_SIZE", "ARCHIVE_FETCH_CONCURRENCY",
   [
@@ -50,6 +56,10 @@ const load = new Function(
     extractBraced("function emptyArchiveEntry"),
     "const archiveCache = { tasks: emptyArchiveEntry(), dates: emptyArchiveEntry(), wishes: emptyArchiveEntry(), memories: emptyArchiveEntry(), done_tasks: emptyArchiveEntry(), done_wishes: emptyArchiveEntry(), movies: emptyArchiveEntry(), quotes: emptyArchiveEntry(), places: emptyArchiveEntry(), trips: emptyArchiveEntry(), goals: emptyArchiveEntry(), done_goals: emptyArchiveEntry(), savings: emptyArchiveEntry() };",
     "const ARCHIVE_KEYS_BY_TYPE = { memories: ['memories'], dates: ['dates'], tasks: ['tasks', 'done_tasks'], wishes: ['wishes', 'done_wishes'], movies: ['movies'], quotes: ['quotes'], places: ['places'], trips: ['trips'], goals: ['goals', 'done_goals'], savings: ['savings'] };",
+    extractLine("const ARCHIVE_STATE_SOURCES"),
+    extractBraced("function archiveNeedsFetch"),
+    extractBraced("function archiveTypesForStateChange"),
+    extractBraced("function deepEqual"),
     extractBraced("function resetArchiveCache"),
     extractBraced("function syncArchiveCachePair"),
     extractBraced("function removeFromArchiveCache"),
@@ -549,6 +559,11 @@ function loadRefreshState({ request, revalidateArchiveCache, render, handleReque
       // Прогрев аватаров к refreshState отношения не имеет — заглушка,
       // иначе вызов уйдёт в ReferenceError и тест увидит «сетевую ошибку».
       "async function preloadPairAvatars() {}",
+      "const STATE_RECENT_LIMIT = 10;",
+      "const STATE_ACTIVE_LIMIT = 200;",
+      extractLine("const ARCHIVE_STATE_SOURCES"),
+      extractBraced("function archiveNeedsFetch"),
+      extractBraced("function archiveTypesForStateChange"),
       extractBraced("function deepEqual"),
       extractBraced("async function refreshState"),
       "return { refreshState, setAppState: (v) => { appState = v; }, setFloPartner: (v) => { floPartner = v; } };"
@@ -672,4 +687,80 @@ test("refreshState: параллельный запуск блокируется
   expired.setAppState({ v: 0 });
   await expired.refreshState();
   deepStrictEqual(errors, ["Сессия истекла"]);
+});
+
+// ------------------------------------------------------------------
+// 2026-12-26: предзагрузка не тянет пустые хвосты, ревалидация — только
+// изменившиеся типы (аудит P1-3/P1-4)
+// ------------------------------------------------------------------
+test("preloadAllArchives: наборы ниже лимита state не запрашиваются", async () => {
+  const calls = [];
+  const ctx = makeCtx(async (path) => {
+    const type = new URL(path, "http://x").searchParams.get("type");
+    calls.push(type);
+    return { items: [{ id: 1 }], hasMore: false, remaining: 0, page: 0 };
+  });
+  ctx.setAppState({
+    pair: { id: 5 },
+    tasks: [{ id: 1 }],
+    dates: [],
+    memories: [{ id: 1, body: "запись" }],
+    completedTasks: [],
+    // movies ровно на границе 200 — хвост возможен, предзагрузка нужна
+    movies: Array.from({ length: 200 }, (_, i) => ({ id: i + 1, title: `m${i}` })),
+    quotes: Array.from({ length: 200 }, (_, i) => ({ id: i + 1, body: "q" }))
+  });
+  ctx.syncArchiveCachePair();
+  await ctx.preloadAllArchives();
+  equal(calls.includes("movies"), true, "movies на границе лимита должен предзагружаться");
+  equal(calls.includes("quotes"), true, "quotes на границе лимита должен предзагружаться");
+  equal(calls.includes("memories"), false, "memories ниже лимита 10 не должен запрашиваться");
+  equal(calls.includes("tasks"), false, "tasks ниже лимита 200 не должен запрашиваться");
+  equal(ctx.archiveCache.memories.page, -1);
+  equal(ctx.archiveMoreHtml("memories", 1), "");
+});
+
+test("revalidateArchiveCache: с списком типов перезагружает только их", async () => {
+  const calls = [];
+  const ctx = makeCtx(async (path) => {
+    calls.push(path);
+    return { items: [{ id: 1 }], hasMore: false, remaining: 0, page: 0 };
+  });
+  ctx.setAppState({ pair: { id: 1 } });
+  ctx.syncArchiveCachePair();
+  ctx.archiveCache.memories.page = 0;
+  ctx.archiveCache.memories.items.push({ id: 1, body: "x" });
+  ctx.archiveCache.quotes.page = 0;
+  ctx.archiveCache.quotes.items.push({ id: 2, body: "q" });
+  await ctx.revalidateArchiveCache(new Set(["memories"]));
+  equal(calls.length, 1);
+  equal(calls[0].includes("type=memories"), true);
+  equal(ctx.archiveCache.quotes.items.length, 1, "нетронутый тип остался прежним");
+});
+
+test("refreshState: ревалидация получает только изменившиеся типы", async () => {
+  const received = [];
+  const refresh = loadRefreshState({
+    request: async () => ({
+      v: 1,
+      memories: [{ id: 2, body: "new" }],
+      tasks: [{ id: 1, title: "старый план" }],
+      quotes: [{ id: 1, body: "q" }]
+    }),
+    revalidateArchiveCache: async (types) => { received.push(types); },
+    render: () => {},
+    handleRequestError: () => {}
+  });
+  refresh.setAppState({
+    v: 0,
+    memories: [{ id: 1, body: "old" }],
+    tasks: [{ id: 1, title: "старый план" }],
+    quotes: [{ id: 1, body: "q" }]
+  });
+  await refresh.refreshState();
+  equal(received.length, 1);
+  ok(received[0] instanceof Set, "типы должны передаваться множеством");
+  ok(received[0].has("memories"), "изменившиеся воспоминания должны ревалидироваться");
+  ok(!received[0].has("tasks"), "неизменившиеся планы ревалидировать не нужно");
+  ok(!received[0].has("quotes"), "неизменившиеся цитаты ревалидировать не нужно");
 });

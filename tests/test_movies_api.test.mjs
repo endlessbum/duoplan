@@ -339,6 +339,7 @@ test(
 function loadRefresh(movieInfoStub, clock = () => 1000) {
   const body = [
     extractLine(workerSource, "const RATING_RECHECK_SECONDS"),
+    extractBraced(workerSource, "function movieRatingRefreshCandidates"),
     extractBraced(workerSource, "async function refreshMovieRatings"),
     "return refreshMovieRatings;"
   ].join("\n");
@@ -572,9 +573,9 @@ test("уникальный индекс кино создаётся после �
 // на источник, синхронный await подставлял state под клиентский таймаут
 // (репорт аудита 2026-11-06). Обновление уходит в ctx.waitUntil.
 test("/api/state отдаёт ответ, не дожидаясь обновления рейтингов", () => {
-  ok(workerSource.includes("ctx.waitUntil(refresh)"), "нет ctx.waitUntil для refreshMovieRatings");
-  ok(!workerSource.includes("await refreshMovieRatings"), "остался синхронный await refreshMovieRatings");
-  ok(workerSource.includes("ctx.waitUntil(refresh)"), "фоновая задача рейтингов не поставлена в очередь");
+  ok(workerSource.includes('sdkTasks.enqueue("refreshMovieRatings"'), "обновление рейтингов не ставится в очередь задач");
+  ok(workerSource.includes("ctx.waitUntil(refresh)"), "нет фолбэк-ветки ctx.waitUntil для refreshMovieRatings");
+  ok(!/await refreshMovieRatings\(env, result\.movies\)/.test(workerSource), "остался синхронный await refreshMovieRatings в /api/state");
 });
 
 test("PD-MOVIES-001: раздельные наборы movies/completedMovies и подтверждение unwatched", () => {

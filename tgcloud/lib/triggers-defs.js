@@ -244,7 +244,26 @@ END`,
     sql: `CREATE TRIGGER IF NOT EXISTS memories_after_delete_cleanup
 AFTER DELETE ON memories
 BEGIN
+  DELETE FROM photo_data_chunks WHERE photo_id IN (SELECT id FROM photos WHERE entity_type='memory' AND entity_id=OLD.id);
   DELETE FROM photos WHERE entity_type='memory' AND entity_id=OLD.id;
+END`,
+  },
+  {
+    name: 'wishes_after_delete_cleanup',
+    sql: `CREATE TRIGGER IF NOT EXISTS wishes_after_delete_cleanup
+AFTER DELETE ON wishes
+BEGIN
+  DELETE FROM photo_data_chunks WHERE photo_id IN (SELECT id FROM photos WHERE entity_type='wish' AND entity_id=OLD.id);
+  DELETE FROM photos WHERE entity_type='wish' AND entity_id=OLD.id;
+END`,
+  },
+  {
+    name: 'photos_memory_limit_before_insert',
+    sql: `CREATE TRIGGER IF NOT EXISTS photos_memory_limit_before_insert
+BEFORE INSERT ON photos
+WHEN NEW.entity_type='memory' AND (SELECT COUNT(*) FROM photos WHERE entity_type='memory' AND entity_id=NEW.entity_id) >= 5
+BEGIN
+  SELECT RAISE(ABORT, 'PHOTO_LIMIT_REACHED');
 END`,
   },
   {

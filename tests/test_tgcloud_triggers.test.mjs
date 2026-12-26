@@ -21,6 +21,8 @@ const EXPECTED = [
   "pairs_after_leave_sync",
   "pairs_after_delete_cleanup",
   "memories_after_delete_cleanup",
+  "wishes_after_delete_cleanup",
+  "photos_memory_limit_before_insert",
   "movies_after_delete_cleanup",
   "movie_groups_after_delete_cleanup",
   "goals_after_delete_cleanup",
@@ -54,6 +56,7 @@ function freshDb() {
     CREATE TABLE health_meds (id INTEGER PRIMARY KEY AUTOINCREMENT);
     CREATE TABLE health_med_logs (med_id INTEGER, date TEXT);
     CREATE TABLE memories (id INTEGER PRIMARY KEY, pair_id INTEGER, photo_id INTEGER);
+    CREATE TABLE wishes (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE photos (id INTEGER PRIMARY KEY, pair_id INTEGER, entity_type TEXT, entity_id INTEGER);
   `);
   for (const trigger of TRIGGERS) db.exec(trigger.sql);
@@ -192,12 +195,12 @@ test("triggers: pair leave and delete keep dependencies consistent", () => {
   db.exec(`
     CREATE TABLE tasks (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE dates (id INTEGER PRIMARY KEY, pair_id INTEGER);
-    CREATE TABLE wishes (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE daily_rolls (pair_id INTEGER, day TEXT);
     CREATE TABLE quotes (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE places (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE trips (id INTEGER PRIMARY KEY, pair_id INTEGER);
     CREATE TABLE closed_codes (code TEXT PRIMARY KEY, closed_at INTEGER);
+    CREATE TABLE photo_data_chunks (photo_id INTEGER NOT NULL, chunk_index INTEGER NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (photo_id, chunk_index));
   `);
   // Re-apply triggers after new tables are available (the DB cleanup triggers
   // were created before tables existed only if they reference missing tables —
@@ -220,7 +223,9 @@ test("triggers: pair leave and delete keep dependencies consistent", () => {
   // Last participant: DELETE pairs removes every pair-owned row.
   db.exec("INSERT INTO tasks(pair_id) VALUES(7)");
   db.exec("INSERT INTO dates(pair_id) VALUES(7)");
-  db.exec("INSERT INTO memories(pair_id) VALUES(7)");
+  db.exec("INSERT INTO memories(id,pair_id) VALUES(70,7)");
+  db.exec("INSERT INTO photos(id,pair_id,entity_type,entity_id) VALUES(71,7,'memory',70)");
+  db.exec("INSERT INTO photo_data_chunks(photo_id,chunk_index,size,data) VALUES(71,0,1,X'00')");
   db.exec("INSERT INTO wishes(pair_id) VALUES(7)");
   db.exec("INSERT INTO daily_rolls(pair_id,day) VALUES(7,'2026-12-02')");
   db.exec("INSERT INTO quotes(pair_id) VALUES(7)");
@@ -236,7 +241,7 @@ test("triggers: pair leave and delete keep dependencies consistent", () => {
   db.exec("INSERT INTO savings(id,pair_id,target,collected) VALUES(33,7,100,0)");
   db.exec("INSERT INTO savings_deposits(saving_id,amount) VALUES(33,5)");
   db.exec("DELETE FROM pairs WHERE id=7");
-  for (const table of ["tasks", "dates", "memories", "wishes", "daily_rolls", "quotes", "places", "trips", "movies", "movie_ratings", "movie_groups", "movie_group_items", "goals", "goal_items", "savings", "savings_deposits", "pair_members"]) {
+  for (const table of ["tasks", "dates", "memories", "photos", "photo_data_chunks", "wishes", "daily_rolls", "quotes", "places", "trips", "movies", "movie_ratings", "movie_groups", "movie_group_items", "goals", "goal_items", "savings", "savings_deposits", "pair_members"]) {
     equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, `${table} остался после удаления пары`);
   }
   const user = db.prepare("SELECT pair_id FROM users WHERE tg_id=1").get();

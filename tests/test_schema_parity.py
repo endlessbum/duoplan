@@ -12,7 +12,7 @@ WORKER = ROOT / "tgcloud" / "lib" / "worker.js"
 # Локальные таблицы, которых нет в D1 по замыслу: FSM-состояния хранит только
 # Python-бот (SQLite), в Worker они не нужны.
 LOCAL_ONLY_TABLES = {"fsm_states"}
-LEGACY_D1_COLUMNS = {("memories", "photo_id")}
+LEGACY_D1_COLUMNS = {("memories", "photo_id"), ("wishes", "photo_id")}
 
 
 def _split_columns(body: str) -> list[tuple[str, bool]]:
@@ -129,6 +129,8 @@ def test_shared_tables_have_same_columns_everywhere():
             compare_local = local_columns
             if label == "migrations":
                 compare_local = local_columns - {"photo_id"}
+            if table == "wishes":
+                other_columns = other_columns - {"photo_id"}
             if compare_local != other_columns:
                 extra = sorted(compare_local - other_columns)
                 missing = sorted(other_columns - compare_local)

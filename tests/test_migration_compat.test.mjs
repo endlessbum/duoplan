@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const base64Source = readFileSync(join(root, "tgcloud/lib/base64.js"), "utf8").replace(/^export /gm, "");
 const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8")
+  .replace(/^import \{ decodeBase64Bytes, encodeBase64Bytes \} from '\.\/base64\.js';?\s*$/m, () => base64Source)
   .replace(/^import .* from 'sdk';?\s*$/m, "");
 const { api, HttpError } = await import(`data:text/javascript;base64,${Buffer.from(workerSource).toString("base64")}`);
 
@@ -70,6 +72,7 @@ test("old schema before migrate: state and archive work without photo_id/photos"
 
   // Mimic the schema deployed before `tgcloud migrate` (old production DB).
   db._db.exec("DROP TRIGGER IF EXISTS memories_after_delete_cleanup");
+  db._db.exec("DROP TRIGGER IF EXISTS wishes_after_delete_cleanup");
   db._db.exec("DROP TABLE photos");
   db._db.exec("ALTER TABLE memories DROP COLUMN photo_id");
 

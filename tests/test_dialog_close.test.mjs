@@ -43,8 +43,8 @@ function openWith(config) {
   // сбрасывает их при каждом открытии, в тесте достаточно нейтральных значений.
   const run = new Function(
     "config", "dialogSubmit", "dialogCancel", "dialogForm", "hideDialogError",
-    "hideDialogCloseConfirm",
-    `let dialogDirty = false; let dialogPhotoInitialMode = null;\n${fragment}`
+    "hideDialogCloseConfirm", "photoContextSignature",
+    `let dialogDirty = false; let dialogPhotoInitialSignature = "";\n${fragment}`
   );
   run(
     config,
@@ -52,7 +52,8 @@ function openWith(config) {
     document.getElementById("dialog-cancel"),
     dialogForm,
     () => {},
-    () => {}
+    () => {},
+    () => ""
   );
   return {
     cancel: document.getElementById("dialog-cancel"),

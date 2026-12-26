@@ -11,7 +11,9 @@ import { dirname, join } from "node:path";
 import { TRIGGERS } from "../tgcloud/lib/triggers-defs.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const base64Source = readFileSync(join(root, "tgcloud/lib/base64.js"), "utf8").replace(/^export /gm, "");
 const workerSource = readFileSync(join(root, "tgcloud/lib/worker.js"), "utf8")
+  .replace(/^import \{ decodeBase64Bytes, encodeBase64Bytes \} from '\.\/base64\.js';?\s*$/m, () => base64Source)
   .replace(/^import .* from 'sdk';?\s*$/m, "");
 const { api, HttpError } = await import(`data:text/javascript;base64,${Buffer.from(workerSource).toString("base64")}`);
 
@@ -65,6 +67,27 @@ async function call(env, method, path, body, userId = 1) {
     if (error instanceof HttpError) return { status: error.status, body: { code: error.code, error: error.message } };
     throw error;
   }
+}
+
+
+async function downloadPhoto(env, photoId, userId = 1) {
+  const meta = await call(env, "GET", `/api/photos/${photoId}`, undefined, userId);
+  if (meta.status !== 200) return meta;
+  const pieces = [];
+  let offset = 0;
+  const total = Number(meta.body.size);
+  const chunkSize = Number(meta.body.chunk_size) || 64 * 1024;
+  while (offset < total) {
+    const length = Math.min(chunkSize, total - offset);
+    const part = await call(env, "GET", `/api/photos/${photoId}/chunk?offset=${offset}&length=${length}`, undefined, userId);
+    if (part.status !== 200) return part;
+    if (Number(part.body.offset) !== offset || Number(part.body.length) !== length) {
+      throw new Error("unexpected chunk range");
+    }
+    pieces.push(Buffer.from(part.body.data_base64, "base64"));
+    offset += length;
+  }
+  return { status: 200, body: { ...meta.body, data_base64: Buffer.concat(pieces).toString("base64") } };
 }
 
 async function setup() {
@@ -122,10 +145,12 @@ const FORMATS = [
 test("photos: original bytes survive upload and download with matching SHA-256", async () => {
   const { env, memoryId } = await setup();
   for (const format of FORMATS) {
+    const memory = await call(env, "POST", "/api/memories", { title: "Фото", body: "Оригинал", day: "2026-12-25" });
+    equal(memory.status, 200);
     const expected = createHash("sha256").update(format.bytes).digest("hex");
     const uploaded = await call(env, "POST", "/api/photos", {
       entity_type: "memory",
-      entity_id: memoryId,
+      entity_id: memory.body.memory_id,
       filename: format.name,
       mime_type: format.mime,
       data_base64: Buffer.from(format.bytes).toString("base64"),
@@ -143,7 +168,7 @@ test("photos: original bytes survive upload and download with matching SHA-256",
     } else {
       equal(dimensions(format.bytes, format.ext).join("x"), `${format.width}x${format.height}`);
     }
-    const downloaded = await call(env, "GET", `/api/photos/${uploaded.body.photo.id}`);
+    const downloaded = await downloadPhoto(env, uploaded.body.photo.id);
     equal(downloaded.status, 200);
     equal(downloaded.body.filename, format.name);
     equal(downloaded.body.mime_type, format.mime);
@@ -170,7 +195,7 @@ test("photos: mismatched content, extension or oversized file are rejected", asy
   });
   equal(wrongExt.status, 400);
   equal(wrongExt.body.code, "PHOTO_EXTENSION_MISMATCH");
-  const tooBig = new Uint8Array(8 * 1024 * 1024 + 1);
+  const tooBig = new Uint8Array(16 * 1024 * 1024 + 1);
   tooBig.set(png, 0);
   const oversized = await call(env, "POST", "/api/photos", {
     entity_id: memoryId, filename: "big.png", mime_type: "image/png", data_base64: Buffer.from(tooBig).toString("base64"),
@@ -196,4 +221,21 @@ test("photos: foreign users cannot read or delete, memory deletion removes the p
   ok(removed.status === 200 || removed.status === 204);
   const rows = db._db.prepare("SELECT COUNT(*) AS n FROM photos WHERE entity_type='memory' AND entity_id=?").get(memoryId);
   equal(Number(rows.n), 0);
+});
+
+test("photos: владелец, вышедший из пары, теряет доступ к её фото", async () => {
+  const { db, env, memoryId } = await setup();
+  const upload = await call(env, "POST", "/api/photos", {
+    entity_id: memoryId, filename: "photo.jpg", mime_type: "image/jpeg",
+    data_base64: Buffer.from(FORMATS[0].bytes).toString("base64"),
+  });
+  equal(upload.status, 200);
+  const photoId = upload.body.photo.id;
+  // Выход из пары: членство пользователя 1 снято, пространство осталось у партнёра.
+  db._db.prepare("DELETE FROM pair_members WHERE tg_id=?").run(1);
+  const meta = await call(env, "GET", `/api/photos/${photoId}`, undefined, 1);
+  equal(meta.status, 404, "вышедший участник не должен читать фото пары");
+  const deleted = await call(env, "DELETE", `/api/photos/${photoId}`, undefined, 1);
+  equal(deleted.status, 404, "вышедший участник не должен удалять фото пары");
+  equal(Number(db._db.prepare("SELECT COUNT(*) AS n FROM photos WHERE id=?").get(photoId).n), 1, "фото должно остаться в паре");
 });

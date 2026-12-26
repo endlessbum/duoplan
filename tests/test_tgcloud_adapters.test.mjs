@@ -100,3 +100,22 @@ function deepEqualBinds(actual, expected) {
   delete copy.__paramCount;
   equal(JSON.stringify(Object.entries(copy)), JSON.stringify(Object.entries(expected)));
 }
+
+test("endpoint api: тело кодируется один раз, потоком, без stage-логов на запрос", () => {
+  const src = read("tgcloud/endpoints/api.js");
+  ok(!src.includes("JSON.stringify(input"), "вход не сериализуется целиком ради лога");
+  ok(/bodyBytes\.byteLength/.test(src), "content-length считается по готовому буферу");
+  ok(/getReader\(\)/.test(src), "тело отдаётся потоком для readJson");
+  ok(!/endpoint_enter|body_received/.test(src), "пошаговые PHOTO_STAGE-логи убраны из каждого запроса");
+});
+
+test("tasks: фоновые задачи рейтингов и уведомлений партнёра; фото-логи по флагу", () => {
+  const ratings = read("tgcloud/tasks/refreshMovieRatings.js");
+  ok(ratings.includes("refreshMovieRatingsForPair"), "задача рейтингов не вызывает refreshMovieRatingsForPair");
+  const presence = read("tgcloud/tasks/notifyPartnerPresence.js");
+  ok(presence.includes("deliverPresenceNotice"), "задача уведомления не вызывает deliverPresenceNotice");
+  const worker = read("tgcloud/lib/worker.js");
+  ok(worker.includes('sdkTasks.enqueue("refreshMovieRatings"'), "рейтинги не ставятся в очередь");
+  ok(worker.includes('sdkTasks.enqueue("notifyPartnerPresence"'), "уведомление партнёра не ставится в очередь");
+  ok(worker.includes("if (!globalThis.__DUOPLAN_PHOTO_DEBUG) return;"), "пошаговые фото-логи должны быть под флагом");
+});

@@ -67,7 +67,9 @@ function makeMockDb({ racingColumns = new Set(), failingColumns = new Set(), app
     tasks: new Set(["id", "pair_id", "title", "status", "created_by", "created_at", "completed_by", "completed_at"]),
     dates: new Set(["id", "pair_id", "title", "day", "recurs", "created_at"]),
     rate_limits: new Set(["bucket_key", "count"]),
-    trips: new Set(["id", "pair_id", "created_by", "title", "note", "visited", "visited_at", "visited_by", "created_at"])
+    trips: new Set(["id", "pair_id", "created_by", "title", "note", "visited", "visited_at", "visited_by", "created_at"]),
+    photos: new Set(["id", "pair_id"]),
+    photo_uploads: new Set(["id", "pair_id"])
   };
   const failedOnce = new Set();
   const log = { alters: [], versionWrite: null, batches: [], runs: [] };
@@ -124,13 +126,17 @@ test("гонка isolate: duplicate column name обрабатывается п�
   // users.timezone упал с "duplicate column name" и был отработан,
   // pairs.timezone добавлен этим isolate штатно.
   deepStrictEqual(log.alters.sort(), [
-    "accent_color", "awaiting_return", "bleeding_details", "clots", "comment", "context", "created_by", "custom_name", "cycle_length_known", "dates_digest_enabled", "dates_digest_time", "day",
-    "details", "digest_enabled", "digest_time", "done_at", "end_unknown", "energy", "expires_at", "gender", "is_private",
-    "is_private", "is_private", "kind", "last_partner", "leakage", "life_impact", "monthly", "monthly", "movie_pick_id", "mucus",
-    "notify_diary",
-    "pain_locations", "pain_score", "partner_custom_name", "photo_id", "photo_url", "place_pick_id",
-    "rating_checked_at", "rating_source", "resume_position", "saving_id", "sex_count", "share_bbt", "share_confirmed", "share_mood", "share_sex", "share_sleep", "shared_at", "show_avatar", "show_cycle_calendar", "show_years", "sick", "sleep_hours", "sleep_quality", "stress", "symptoms_clear",
-    "time", "time", "timezone", "timezone", "title", "travel", "url", "url", "weekly_digest_day", "weekly_digest_enabled", "weekly_digest_time", "weight_kg", "yearly"
+    "accent_color", "awaiting_return", "bleeding_details", "clots", "comment", "completed_at", "context",
+    "created_by", "custom_name", "cycle_length_known", "dates_digest_enabled", "dates_digest_time", "day", "details",
+    "digest_enabled", "digest_time", "done_at", "end_unknown", "energy", "expires_at", "gender", "is_private",
+    "is_private", "is_private", "kind", "last_partner", "leakage", "life_impact", "monthly", "monthly",
+    "movie_pick_id", "mucus", "notify_diary", "operation_id", "operation_id", "pain_locations", "pain_score",
+    "partner_custom_name", "photo_id", "photo_id", "photo_url", "place_pick_id", "rating_checked_at",
+    "rating_source", "result_json", "result_photo_id", "resume_position", "saving_id", "sex_count", "share_bbt",
+    "share_confirmed", "share_mood", "share_sex", "share_sleep", "shared_at", "show_avatar", "show_cycle_calendar",
+    "show_years", "sick", "sleep_hours", "sleep_quality", "started_at", "status", "stress", "symptoms_clear", "time",
+    "time", "timezone", "timezone", "title", "travel", "url", "url", "weekly_digest_day", "weekly_digest_enabled",
+    "weekly_digest_time", "weight_kg", "yearly",
   ]);
 });
 
@@ -161,7 +167,7 @@ test("чистый проход миграции без гонки записы�
   // + place_pick_id/movie_pick_id (pairs, общий рандом — migrations/0049)
   // +1: show_years (PD-DATES-002, migrations/0053), +2: trips.saving_id (поездка → копилка)
   // +1: notes.url (ссылка личной заметки, migrations/0055)
-  deepStrictEqual(log.alters.length, 70);
+  deepStrictEqual(log.alters.length, 78);
 });
 
 test("остальные ошибки ALTER не глушатся", async () => {

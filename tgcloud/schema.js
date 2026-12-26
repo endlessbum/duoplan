@@ -190,10 +190,57 @@ export const photos = table('photos', {
   size: integer('size').notNull(),
   sha256: text('sha256').notNull(),
   data: blob('data').notNull(),
+  operationId: text('operation_id'),
   createdAt: integer('created_at').notNull(),
 }, (t) => ({
   entityIdx: index('idx_photos_entity').on(t.entityType, t.entityId),
   pairIdx: index('idx_photos_pair').on(t.pairId),
+  operationIdx: uniqueIndex('idx_photos_operation').on(t.pairId, t.operationId),
+}));
+
+export const photoDataChunks = table('photo_data_chunks', {
+  photoId: integer('photo_id').notNull(),
+  chunkIndex: integer('chunk_index').notNull(),
+  size: integer('size').notNull(),
+  data: blob('data').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.photoId, t.chunkIndex] }),
+}));
+
+// Temporary chunks for resumable photo upload. Chunks are raw original
+// bytes and are deleted together with the upload after a successful save.
+export const photoUploads = table('photo_uploads', {
+  id: text('id').primaryKey(),
+  ownerId: integer('owner_id').notNull(),
+  pairId: integer('pair_id').notNull(),
+  entityType: text('entity_type').notNull().default('memory'),
+  entityId: integer('entity_id').notNull(),
+  filename: text('filename').notNull(),
+  extension: text('extension').notNull(),
+  mimeType: text('mime_type').notNull(),
+  size: integer('size').notNull(),
+  chunkSize: integer('chunk_size').notNull(),
+  totalChunks: integer('total_chunks').notNull(),
+  sha256: text('sha256'),
+  operationId: text('operation_id'),
+  status: text('status').notNull().default('pending'),
+  resultPhotoId: integer('result_photo_id'),
+  resultJson: text('result_json'),
+  startedAt: integer('started_at'),
+  completedAt: integer('completed_at'),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+}, (t) => ({
+  expiresIdx: index('idx_photo_uploads_expires').on(t.expiresAt),
+}));
+
+export const photoUploadChunks = table('photo_upload_chunks', {
+  uploadId: text('upload_id').notNull(),
+  chunkIndex: integer('chunk_index').notNull(),
+  size: integer('size').notNull(),
+  data: blob('data').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.uploadId, t.chunkIndex] }),
 }));
 
 export const notes = table('notes', {
@@ -236,6 +283,7 @@ export const wishes = table('wishes', {
   comment: text('comment'),
   isPrivate: integer('is_private').notNull().default(0),
   sharedAt: integer('shared_at'),
+  photoId: integer('photo_id'),
 }, (t) => ({
   pairIdx: index('idx_wishes_pair').on(t.pairId, t.done),
 }));

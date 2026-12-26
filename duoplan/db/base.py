@@ -25,7 +25,7 @@ import aiosqlite
 
 from duoplan.db.schema import SCHEMA
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 22
 
 # Миграции вида {версия: [sql]}. Версия 1 — базовая схема из ``SCHEMA``,
 # поэтому здесь описаны только шаги начиная с 2. Все statements идемпотентны,
@@ -179,6 +179,24 @@ MIGRATIONS: dict[int, Sequence[str]] = {
             "AND old.start_date<=COALESCE(NEW.end_date,CASE WHEN NEW.end_unknown=1 THEN (SELECT date(MIN(p.start_date),'-1 day') FROM cycle_periods p WHERE p.tg_id=NEW.tg_id AND p.start_date>NEW.start_date) ELSE '9999-12-31' END) AND COALESCE(old.end_date,CASE WHEN old.end_unknown=1 "
             "THEN date(NEW.start_date,'-1 day') ELSE '9999-12-31' END)>=NEW.start_date) BEGIN SELECT RAISE(ABORT,'PERIOD_OVERLAP'); END"
         ),
+    ),
+    21: (
+        "CREATE TABLE IF NOT EXISTS photo_uploads ("
+        "id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, pair_id INTEGER NOT NULL, "
+        "entity_type TEXT NOT NULL DEFAULT 'memory', entity_id INTEGER NOT NULL, "
+        "filename TEXT NOT NULL, extension TEXT NOT NULL, mime_type TEXT NOT NULL, "
+        "size INTEGER NOT NULL, chunk_size INTEGER NOT NULL, total_chunks INTEGER NOT NULL, "
+        "sha256 TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+        ,
+        "CREATE INDEX IF NOT EXISTS idx_photo_uploads_expires ON photo_uploads(expires_at)",
+        "CREATE TABLE IF NOT EXISTS photo_upload_chunks ("
+        "upload_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, size INTEGER NOT NULL, "
+        "data BLOB NOT NULL, PRIMARY KEY (upload_id, chunk_index))",
+    ),
+    22: (
+        "CREATE TABLE IF NOT EXISTS photo_data_chunks ("
+        "photo_id INTEGER NOT NULL, chunk_index INTEGER NOT NULL, size INTEGER NOT NULL, "
+        "data BLOB NOT NULL, PRIMARY KEY (photo_id, chunk_index))",
     ),
 }
 

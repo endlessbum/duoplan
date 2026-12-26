@@ -13,10 +13,10 @@ Mini App `https://app9029409841.tgcloud.ai/app`). Cloudflare Worker, Wrangler и
 | `tgcloud/handlers/` | Telegram-апдейты (`message`, `callback_query`, `widget_query`) |
 | `tgcloud/lib/worker.js` | Актуальное ядро API, бизнес-логика и `ensureSchema` |
 | `tgcloud/lib/db.js`, `sql-compile.js` | SQLite-фасад Telegram Serverless; `batch()` последовательный и не атомарный |
-| `tgcloud/lib/triggers-defs.js` | 17 SQL-триггеров: XP, копилки, пары, каскадное удаление, фото |
+| `tgcloud/lib/triggers-defs.js` | 19 SQL-триггеров: XP, копилки, пары, каскадное удаление, фото и лимит 5 фото воспоминания |
 | `tgcloud/lib/triggers.js` | Установка/проверка триггеров и maintenance-блокировка на время замены |
 | `tgcloud/tasks/notificationTick.js` | Расписание каждые 15 минут: сводки, напоминания Фло и здоровья |
-| `tgcloud/tasks/installTriggers.js` / `verifyTriggers.js` | Установка и проверка всех 17 триггеров |
+| `tgcloud/tasks/installTriggers.js` / `verifyTriggers.js` | Установка и проверка всех 19 триггеров |
 | `tgcloud/tasks/setConfig.js` / `setEnvironment.js` | Несекретная конфигурация в `kv` и маркер окружения БД |
 | `tgcloud/tasks/schemaHealth.js` | Read-only диагностика схемы, колонок, триггеров и сирот |
 | `tgcloud.jsonc` | Статика Mini App (`dist`), HTTP-заголовки, расписание |
@@ -126,7 +126,8 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
 11. Изучить список изменений и отдельно проверить:
     - таблица `photos` добавляется;
     - колонка `memories.photo_id` добавляется;
-    - нет неожиданных `DROP TABLE`/`DROP COLUMN`.
+    - нет неожиданных `DROP TABLE`/`DROP COLUMN`;
+    - `photo_uploads` получает `operation_id`, `status`, `result_photo_id`, `result_json`, `started_at`, `completed_at`, а `photos` — `operation_id` и уникальный индекс `(pair_id, operation_id)`.
     При любом разрушительном изменении остановиться и запросить разрешение.
 12. Применить миграцию:
     ```bash
@@ -139,7 +140,7 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
     npx tgcloud run tasks/schemaHealth '{}'
     ```
     До установки триггеров она ожидаемо покажет `MISSING_TRIGGER`; после
-    этапа 5 должна вернуть `ok: true` при 40 таблицах и 17 триггерах.
+    этапа 5 должна вернуть `ok: true` при 43 таблицах и 19 триггерах.
 
 ### Этап 4. Snapshot Import (только для подготовленной пустой базы)
 
@@ -159,19 +160,19 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
 
 ### Этап 5. Триггеры
 
-16. Установить и проверить 17 триггеров:
+16. Установить и проверить 19 триггеров (включая `photos_memory_limit_before_insert`):
     ```bash
     npx tgcloud run tasks/installTriggers '{}'
     npx tgcloud run tasks/verifyTriggers '{}'
     ```
-    Ожидаемо: `expected` = 17 имён, `installed`/`count` = 17.
+    Ожидаемо: `expected` = 19 имён, `installed`/`count` = 19.
     Если остался `app_meta.maintenance_triggers=1`, API отвечает 503 на записи;
     переустановить триггеры и повторить проверку.
 17. Повторить read-only диагностику:
     ```bash
     npx tgcloud run tasks/schemaHealth '{}'
     ```
-    Ожидаемо: `ok: true`, 40 таблиц, 17 триггеров, нет сирот.
+    Ожидаемо: `ok: true`, 43 таблицы, 19 триггеров, нет сирот.
 
 ### Этап 6. Проверка после миграции
 
@@ -188,7 +189,10 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
     корректный initData — авторизация; некорректная подпись — отказ.
 20. Проверить загрузку/скачивание JPEG, PNG, WebP, GIF, HEIC, HEIF: исходные
     байты, размер, MIME, имя, SHA-256, права 404 для чужого, удаление фото
-    вместе с записью дневника. Проверить лимит 8 МБ и отказ при превышении.
+    вместе с записью дневника. Проверить лимит 16 МБ и отказ при превышении,
+    лимит 5 фото воспоминания (включая одновременные запросы), замену фото
+    желания, повторный `finish` без дубля, повторное удаление (идемпотентность)
+    и скачивание частей 64/128/256/512 КБ на реальном Telegram WebView.
 21. Проверить создание/вход/выход пары, дневник, цели, копилки, кино, контакты,
     Фло и приватность удаления Фло.
 22. Проверить уведомления и cron-логи `notificationTick`; тестовые
@@ -199,11 +203,18 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
 
 ## Хранилище фотографий в релизе
 
-- Фото лежат в SQLite BLOB (`photos.data`), без сжатия и перекодирования.
-- Лимит: 8 МБ на файл; тело запроса `/api/photos` до 12 МБ (base64 только
-  транспорт JSON-моста).
+- Фото лежат в SQLite BLOB (`photos.data` для файлов до 1 МиБ,
+  `photo_data_chunks` для крупных оригиналов), без сжатия и перекодирования.
+- Лимит: 16 МБ на файл; тело запроса `/api/photos` до 24 МБ (base64 только
+  транспорт JSON-моста). Лимит 5 фото воспоминания дополнительно защищён
+  SQL-триггером `photos_memory_limit_before_insert`.
 - Форматы: JPEG, PNG, WebP, GIF, HEIC/HEIF; исходный MIME сохраняется.
-- При удалении записи дневника триггер удаляет связанные строки `photos`.
+- Завершение чанковой загрузки идемпотентно: `photo_uploads.status='completed'`
+  хранит `result_photo_id`/`result_json` 24 часа; повторный `finish` возвращает
+  исходный результат и не создаёт дубль. Прямая загрузка использует
+  `operation_id` с уникальным индексом `(pair_id, operation_id)`.
+- При удалении записи дневника/желания триггер удаляет связанные строки
+  `photos` и `photo_data_chunks`.
 - Реальные ограничения платформы по BLOB и размеру HTTP-запроса проверять
   только на тестовой базе; стресс-тесты на production запрещены.
 - До миграции (старая схема) фото-эндпоинты отвечают 503
@@ -226,7 +237,7 @@ npx tgcloud run tasks/setConfig '{"ownerIds":"<id1,id2>"}'
 ## Известные ограничения
 
 - В Serverless SQLite нет многооператорных транзакций и enforcement внешних
-  ключей; инварианты держат 17 триггеров, критические операции сведены к одной
+  ключей; инварианты держат 19 триггеров, критические операции сведены к одной
   SQL-команде или компенсации.
 - `batch()` в фасаде последовательный и не используется в актуальном worker.
 - При обновлении определения триггера на время `DROP`/`CREATE` действует

@@ -55,30 +55,29 @@ function req(body, headers = {}) {
 }
 
 test("кирилиллический JSON больше лимита в байтах → 413 даже без Content-Length", async () => {
-  // 600К символов «я» = ~1.2МБ UTF-8: text.length (~600К) меньше лимита,
-  // реальный размер больше — именно обход BUG-02.
-  const big = JSON.stringify({ note: "я".repeat(600_000) });
+  // 1.1М символов «я» = ~2.2МБ UTF-8: text.length меньше лимита в байтах.
+  const big = JSON.stringify({ note: "я".repeat(1_100_000) });
   const request = req(big); // Content-Length не передаём
   await rejects(readJson(request), error => error.status === 413 && error.code === "PAYLOAD_TOO_LARGE");
 });
 
 test("тело чуть меньше лимита в байтах принимается", async () => {
-  const note = "x".repeat(999_000);
+  const note = "x".repeat(1_999_000);
   const request = req(JSON.stringify({ note }));
   const body = await readJson(request);
-  equal(body.note.length, 999_000);
+  equal(body.note.length, 1_999_000);
 });
 
 test("кирилиллица у границы: UTF-8-байты считаются, не code units", async () => {
   // «я» = 2 байта UTF-8. Подбираем строку так, чтобы code units < лимита,
   // а байты > лимита — старый код пропускал, новый обязан отклонить.
-  const note = "я".repeat(510_000); // ~1.02МБ
+  const note = "я".repeat(1_010_000); // ~2.02МБ
   const request = req(JSON.stringify({ note }));
   await rejects(readJson(request), error => error.status === 413);
 });
 
 test("Content-Length больше лимита отклоняется до чтения тела", async () => {
-  const request = req("{}", { "content-length": "2000000" });
+  const request = req("{}", { "content-length": "2000001" });
   await rejects(readJson(request), error => error.status === 413);
 });
 

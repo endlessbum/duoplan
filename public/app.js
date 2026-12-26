@@ -29,9 +29,11 @@
   // !dialogContext, и выйти из пространства было невозможно (репорт 2026-11-01).
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    if (photoViewerState) closePhotoViewer();
     // Окно закрылось — тост возвращается в body. Текст и таймер не сбрасываем:
     // уведомление, показанное перед закрытием, должно дочитаться.
     syncToastLayer();
+    revokePhotoUrlsWithin(dialogFields);
     const closedContext = dialogContext;
     dialogContext = null;
     // Черновик менеджера группы принадлежит конкретному открытию диалога:
@@ -201,6 +203,26 @@
     watched_movies: emptyArchiveEntry(),
     savings: emptyArchiveEntry()
   };
+  // Откуда в /api/state живёт набор и с какого размера начинается его
+  // архивный хвост: пока state не упёрся в лимит, страницы /api/archive пусты.
+  const ARCHIVE_STATE_SOURCES = { tasks: ["tasks", STATE_ACTIVE_LIMIT], dates: ["dates", STATE_ACTIVE_LIMIT], birthdays: ["birthdays", STATE_ACTIVE_LIMIT], wishes: ["wishes", STATE_ACTIVE_LIMIT], private_wishes: ["privateWishes", STATE_ACTIVE_LIMIT], memories: ["memories", STATE_RECENT_LIMIT], done_tasks: ["completedTasks", STATE_RECENT_LIMIT], done_wishes: ["completedWishes", STATE_RECENT_LIMIT], movies: ["movies", STATE_ACTIVE_LIMIT], watched_movies: ["completedMovies", STATE_RECENT_LIMIT], quotes: ["quotes", STATE_ACTIVE_LIMIT], places: ["places", STATE_ACTIVE_LIMIT], trips: ["trips", STATE_ACTIVE_LIMIT], goals: ["goals", STATE_ACTIVE_LIMIT], done_goals: ["completedGoals", STATE_RECENT_LIMIT], savings: ["savings", STATE_ACTIVE_LIMIT] };
+  function archiveNeedsFetch(type) {
+    const source = ARCHIVE_STATE_SOURCES[type];
+    if (!source) return true;
+    const list = appState?.[source[0]];
+    // Состояние неизвестно (тесты, ранний вызов) — безопаснее догрузить.
+    if (!Array.isArray(list)) return true;
+    return list.length >= source[1];
+  }
+  // Какие типы архивов могли измениться между двумя состояниями: фоновая
+  // ревалидация перезагружает только их, а не все 16 наборов.
+  function archiveTypesForStateChange(prev, next) {
+    const types = new Set();
+    for (const [type, [key]] of Object.entries(ARCHIVE_STATE_SOURCES)) {
+      if (!deepEqual(prev?.[key], next?.[key])) types.add(type);
+    }
+    return types;
+  }
   let archiveCachePairId = null;
   function emptyArchiveEntry() {
     // remaining — сколько записей сервер ещё не отдал (для счётчика на кнопке);
@@ -383,6 +405,9 @@
     await Promise.all(Object.keys(archiveCache).map(async (type) => {
       const cache = archiveCache[type];
       if (cache.loading) return;
+      // Хвост архива есть только у набора, упёршегося в лимит state: иначе
+      // все записи уже пришли в /api/state и запрос к /api/archive пустой.
+      if (!archiveNeedsFetch(type)) return;
       cache.loading = true;
       try {
         const full = await fetchArchiveEverything(type);
@@ -406,9 +431,11 @@
   // перезагружает все загруженные типы целиком — параллельно, чтобы сверка
   // не растягивалась на десятки последовательных запросов. Сбой сети сбрасывает
   // тип: лучше схлопнувшийся список, чем устаревшие записи партнёра.
-  async function revalidateArchiveCache() {
+  async function revalidateArchiveCache(types = null) {
     const pairIdAtStart = archiveCachePairId;
+    const wanted = types instanceof Set ? types : null;
     await Promise.all(Object.keys(archiveCache).map(async (type) => {
+      if (wanted && !wanted.has(type)) return;
       const cache = archiveCache[type];
       if (cache.page < 0 || cache.loading) return;
       cache.loading = true;
@@ -1140,6 +1167,7 @@
       const timer = setTimeout(() => {
         const error = new Error("Сервер не ответил. Попробуйте ещё раз.");
         error.status = 0;
+        error.timeout = true;
         finish(error);
       }, REQUEST_TIMEOUT_MS);
       try {
@@ -1149,10 +1177,35 @@
             return;
           }
           const parameters = err.parameters || {};
-          const error = new Error(err.message || err.description || "Не удалось выполнить запрос");
-          error.status = Number(parameters.status) || Number(err.status)
+          const rawMessage = String(err.message || err.description || "");
+          const status = Number(parameters.status) || Number(err.status)
             || (err.type === "ENDPOINT_ERROR" ? 400 : 500);
+          const serverlessType = String(err.type || "");
+          const payloadTooLarge = status === 413 || /payload.*too large|request entity too large|too large/i.test(rawMessage) || serverlessType === "REQUEST_TOO_LARGE";
+          // Only an explicit platform payload/size rejection may trigger the
+          // chunked fallback; errors without requestId are not all platform
+          // rejections (timeouts, network failures and endpoint errors differ).
+          const platformRejected = payloadTooLarge && !parameters.requestId && serverlessType !== "ENDPOINT_ERROR";
+          const network = /network|failed to fetch|load failed/i.test(rawMessage) && !parameters.requestId;
+          let message = rawMessage || "Не удалось выполнить запрос";
+          if (status === 0 || network) {
+            message = "Нет соединения с сервером. Проверьте интернет и попробуйте ещё раз.";
+          } else if (payloadTooLarge) {
+            message = "Запрос слишком большой для сервера. Попробуйте ещё раз.";
+          } else if (platformRejected && /server error|internal server/i.test(rawMessage)) {
+            message = "Платформа отклонила запрос до сервера. Попробуйте ещё раз.";
+          } else if (serverlessType !== "ENDPOINT_ERROR" && /server error|internal server/i.test(rawMessage)) {
+            message = "Ошибка сервера. Попробуйте ещё раз.";
+          }
+          if (parameters.requestId && !message.includes("Код запроса:")) message += ` Код запроса: ${parameters.requestId}`;
+          const error = new Error(message);
+          error.status = status;
           error.code = parameters.code;
+          error.requestId = parameters.requestId;
+          error.platformRejected = platformRejected;
+          error.timeout = false;
+          error.network = network;
+          error.serverlessType = serverlessType;
           finish(error);
         });
       } catch (error) {
@@ -1206,9 +1259,12 @@
         payload = {};
       }
       if (!response.ok) {
-        const error = new Error(payload.error || payload.message || `Ошибка ${response.status}`);
+        let message = payload.error || payload.message || `Ошибка ${response.status}`;
+        if (payload.requestId && !message.includes("Код запроса:")) message += ` Код запроса: ${payload.requestId}`;
+        const error = new Error(message);
         error.status = response.status;
         error.code = payload.code;
+        error.requestId = payload.requestId;
         throw error;
       }
       return payload;
@@ -1277,11 +1333,13 @@
     syncHomeScreenButton();
     const pair = appState?.pair;
     const isSubScreen = currentTab !== "home";
+    const viewerOpen = Boolean(photoViewerState);
     // Собственная кнопка «Назад» не используется: навигация идёт через
     // системную tg.BackButton (на главной она скрыта, чтобы показывалась
-    // кнопка закрытия приложения).
+    // кнопка закрытия приложения). Открытый просмотр фото — отдельный шаг
+    // навигации: «Назад» закрывает его, не закрывая вкладку или диалог.
     if (tg?.BackButton) {
-      if (isSubScreen) tg.BackButton.show();
+      if (isSubScreen || viewerOpen) tg.BackButton.show();
       else tg.BackButton.hide();
     }
 
@@ -1346,6 +1404,12 @@
   }
 
   function goBack() {
+    // Просмотр фотографии — верхний слой: первый «Назад» закрывает его,
+    // не закрывая открытое под ним окно записи и не уходя с вкладки.
+    if (photoViewerState) {
+      closePhotoViewer();
+      return;
+    }
     // Открытое окно — первый «Назад» закрывает его, вкладка не трогается.
     // Как и тап по фону: окно с изменениями сначала просит подтверждение.
     if (dialog?.open) {
@@ -2047,7 +2111,14 @@
   // для передачи через JSON-мост Mini App. Состояние диалога — dialogContext.photo:
   // mode "none"|"keep"|"set"|"delete", file, dataUrl, dataBase64, filename,
   // mimeType, size, hadPhoto.
-  const PHOTO_MAX_BYTES = 8 * 1024 * 1024;
+  const PHOTO_MAX_BYTES = 16 * 1024 * 1024;
+  const PHOTO_DIRECT_BASE64_LIMIT = 1500000;
+  const PHOTO_DIRECT_BASE64_SAFE_LIMIT = 600 * 1024;
+  const PHOTO_UPLOAD_CHUNK_SIZE = 512 * 1024;
+  const PHOTO_DOWNLOAD_CHUNK_SIZE = 512 * 1024;
+  const activePhotoObjectUrls = new Set();
+  const wishPhotoObjectUrls = new Set();
+  const photoObjectUrlOwners = new Map();
   const PHOTO_MIME_BY_EXT = {
     jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
     gif: "image/gif", heic: "image/heic", heif: "image/heif"
@@ -2055,7 +2126,20 @@
 
   function photoMimeForFile(file) {
     const ext = String(file?.name || "").split(".").pop().toLowerCase();
-    return file?.type && file.type.startsWith("image/") ? file.type : (PHOTO_MIME_BY_EXT[ext] || "");
+    const extMime = PHOTO_MIME_BY_EXT[ext] || "";
+    if (!extMime) return "";
+    const declared = String(file?.type || "").toLowerCase();
+    if (!declared) return extMime;
+    const family = (mime) => (mime === "image/heif" ? "image/heic" : mime);
+    if (family(declared) !== family(extMime)) return "";
+    return declared;
+  }
+
+  function photoOperationId() {
+    try {
+      if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    } catch {}
+    return `photo-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
   }
 
   function photoSizeLabel(bytes) {
@@ -2065,53 +2149,112 @@
     return `${n} Б`;
   }
 
+  function createPhotoContext({ entityType = "memory", maxPhotos = 1, existing = [], isPrivate = false } = {}) {
+    const ids = (existing || []).map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+    return {
+      entityType,
+      isPrivate: Boolean(isPrivate),
+      maxPhotos,
+      existing: ids.map((photoId) => ({ photoId })),
+      removedIds: [],
+      items: [],
+      busy: false,
+      uploadFailed: false,
+      uploadError: "",
+      uploadStage: "",
+      createdEntityId: 0,
+      hadPhoto: ids.length > 0,
+      photoId: ids[0] || 0
+    };
+  }
+
+  function photoNoteText(state) {
+    const st = state || {};
+    const base = "Фото сохраняется на сервере в исходном виде — без сжатия и изменения разрешения.";
+    if (st.entityType === "wish" && st.isPrivate) {
+      return `${base} Пока желание личное, фото видите только вы.`;
+    }
+    return `${base} Его увидят оба участника пары.`;
+  }
+
+  function photoContextSignature(photo) {
+    if (!photo) return "";
+    return JSON.stringify({
+      existing: (photo.existing || []).map((photo) => Number(photo.photoId)),
+      removed: (photo.removedIds || []).map(Number),
+      items: (photo.items || []).map((item) => item.filename || "")
+    });
+  }
+
   function photoBlockInnerHtml(state) {
-    const st = state || { mode: "none" };
-    const hiddenFile = `<input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" data-photo-file hidden>`;
-    const note = `<p class="photo-note">Фото сохраняется на сервере в исходном виде — без сжатия и изменения разрешения. Его увидят оба участника пары.</p>`;
-    if (st.mode === "set") {
-      return hiddenFile + `
-        <div class="photo-preview" data-photo-preview><img src="${esc(st.dataUrl || "")}" alt="Выбранное фото"></div>
-        <p class="photo-meta">${esc(st.filename || "Фото")} · ${esc(photoSizeLabel(st.size))}</p>
-        <div class="photo-toolbar">
-          <button type="button" class="secondary" data-photo-action="replace">Другое фото</button>
-          <button type="button" class="secondary" data-photo-action="remove">Убрать фото</button>
+    const st = state || {};
+    const maxPhotos = Math.max(1, Number(st.maxPhotos) || 1);
+    const existing = st.existing || [];
+    const removed = new Set((st.removedIds || []).map(Number));
+    const items = st.items || [];
+    const activeExisting = existing.filter((photo) => !removed.has(Number(photo.photoId)));
+    const total = activeExisting.length + items.length;
+    const hiddenFile = `<input type="file"${maxPhotos > 1 ? " multiple" : ""} accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" data-photo-file hidden>`;
+    const note = `<p class="photo-note" data-photo-note>${esc(photoNoteText(st))}</p>`;
+    const existingHtml = existing.map((photo, index) => {
+      const id = Number(photo.photoId);
+      const isRemoved = removed.has(id);
+      return `
+      <div class="photo-existing${isRemoved ? " is-removed" : ""}" data-photo-existing="${id}">
+        <div class="photo-preview photo-existing-preview" data-photo-existing-preview="${id}"></div>
+        <div class="photo-existing-info">
+          <p class="photo-meta" data-photo-existing-name>Фото ${index + 1}${isRemoved ? " · будет удалено" : ""}</p>
+          ${isRemoved
+            ? `<button type="button" class="secondary" data-photo-action="restore-existing" data-photo-id="${id}">Вернуть</button>`
+            : `<button type="button" class="secondary" data-photo-action="remove-existing" data-photo-id="${id}">Удалить</button>`}
         </div>
-        ${note}
-        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
-    }
-    if (st.mode === "delete") {
-      return hiddenFile + `
-        <p class="photo-status is-warn">Фото будет удалено при сохранении записи.</p>
-        <div class="photo-toolbar">
-          <button type="button" class="secondary" data-photo-action="undo-delete">Вернуть фото</button>
-          <button type="button" class="secondary" data-photo-action="replace">Выбрать другое фото</button>
-        </div>
-        ${note}
-        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
-    }
-    if (st.mode === "keep") {
-      return hiddenFile + `
-        <p class="photo-meta" data-photo-current>${st.photoId ? "Фото прикреплено" : "Фото прикреплено"}${st.filename ? ` · ${esc(st.filename)}` : ""}</p>
-        <div class="photo-toolbar">
-          <button type="button" class="secondary" data-photo-action="replace">Заменить фото</button>
-          <button type="button" class="secondary" data-photo-action="delete">Удалить фото</button>
-        </div>
-        ${note}
-        <p class="photo-status" data-photo-status aria-live="polite"></p>`;
-    }
-    return hiddenFile + `
-      <div class="photo-toolbar">
-        <button type="button" class="secondary full" data-photo-action="pick">Добавить фото</button>
-      </div>
+      </div>`;
+    }).join("");
+    const itemsHtml = items.map((item, index) => `
+      <div class="photo-preview-item" data-photo-item="${index}">
+        <div class="photo-preview" data-photo-preview><img src="${esc(item.dataUrl || "")}" alt="Выбранное фото"></div>
+        <p class="photo-meta">${esc(item.filename || "Фото")} · ${esc(photoSizeLabel(item.size))}</p>
+        <button type="button" class="secondary" data-photo-action="remove-new" data-photo-index="${index}">Убрать</button>
+      </div>`).join("");
+    const addButton = total < maxPhotos
+      ? `<div class="photo-toolbar"><button type="button" class="secondary full" data-photo-action="pick">${maxPhotos > 1 ? `Добавить фото (${total}/${maxPhotos})` : "Добавить фото"}</button></div>`
+      : `<p class="photo-meta">Можно приложить не больше ${maxPhotos} фото</p>`;
+    return hiddenFile + existingHtml + itemsHtml + addButton + `
+      ${st.uploadFailed ? `<button type="button" class="secondary full photo-retry" data-photo-action="retry-upload">Повторить загрузку фото</button>` : ""}
       ${note}
       <p class="photo-status" data-photo-status aria-live="polite"></p>`;
+  }
+
+  function hydratePhotoEditThumbs() {
+    if (!dialogContext?.photo) return;
+    dialogFields.querySelectorAll("[data-photo-existing-preview]").forEach((container) => {
+      const photoId = Number(container.dataset.photoExistingPreview);
+      if (!photoId) return;
+      hydrateMemoryPhoto(container, photoId, {
+        allowOutsideDialog: true,
+        compact: true,
+        render: (target, id, entry) => {
+          renderMemoryPreviewPhoto(target, id, entry);
+          const existing = target.closest("[data-photo-existing]");
+          const name = existing?.querySelector("[data-photo-existing-name]");
+          if (name && entry?.filename) {
+            const base = name.textContent.replace(/\s·\sбудет удалено\s*$/, "");
+            name.textContent = existing?.classList.contains("is-removed")
+              ? `${entry.filename} · будет удалено`
+              : entry.filename;
+            if (!name.textContent) name.textContent = base;
+          }
+        }
+      });
+    });
   }
 
   function renderPhotoBlock() {
     const block = dialogFields.querySelector("[data-photo-block]");
     if (!block || !dialogContext?.photo) return;
+    revokePhotoUrlsWithin(block);
     block.innerHTML = photoBlockInnerHtml(dialogContext.photo);
+    hydratePhotoEditThumbs();
   }
 
   function photoStatus(text, isError) {
@@ -2135,84 +2278,839 @@
     });
   }
 
-  async function selectPhotoFile(ctx, file) {
+  function validPhotoBase64(value, expectedLength) {
+    const data = String(value || "");
+    if (!data.length) return "пустые данные";
+    if (expectedLength !== undefined && data.length !== expectedLength) return `длина ${data.length}, ожидалось ${expectedLength}`;
+    if (data.length % 4 !== 0) return "длина не кратна четырём";
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return "недопустимые символы Base64";
+    return "";
+  }
+
+  function photoBase64Error(reason) {
+    const error = new Error("Повреждённые данные файла");
+    error.code = "INVALID_PHOTO_DATA";
+    error.detail = reason;
+    return error;
+  }
+
+  async function selectPhotoFiles(ctx, files) {
     if (!ctx?.photo) return;
-    const mime = photoMimeForFile(file);
-    if (!mime || !PHOTO_MIME_BY_EXT[String(file.name || "").split(".").pop().toLowerCase()]) {
-      photoStatus("Поддерживаются JPEG, PNG, WebP, GIF и HEIC", true);
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    hideDialogError();
+    const p = ctx.photo;
+    const maxPhotos = Math.max(1, Number(p.maxPhotos) || 1);
+    const removedSet = new Set((p.removedIds || []).map(Number));
+    const activeExisting = (p.existing || []).filter((photo) => !removedSet.has(Number(photo.photoId)));
+    const remaining = Math.max(0, maxPhotos - activeExisting.length - p.items.length);
+    if (!remaining) {
+      showDialogError(new Error(`К этому воспоминанию можно приложить не больше ${maxPhotos} фото`));
       return;
     }
-    if (Number(file.size) > PHOTO_MAX_BYTES) {
-      photoStatus("Файл больше 8 МБ", true);
-      return;
-    }
-    ctx.photo.busy = true;
-    photoStatus("Читаем файл…");
+    const chosen = list.slice(0, remaining);
+    p.busy = true;
+    photoStatus("Читаем файлы…");
     try {
-      const { dataBase64, dataUrl } = await readFileAsBase64(file);
-      if (dialogContext !== ctx) return;
-      ctx.photo.busy = false;
-      ctx.photo.mode = "set";
-      ctx.photo.file = file;
-      ctx.photo.filename = file.name;
-      ctx.photo.mimeType = mime;
-      ctx.photo.size = file.size;
-      ctx.photo.dataBase64 = dataBase64;
-      ctx.photo.dataUrl = dataUrl;
+      const validated = chosen.map((file) => {
+        const mime = photoMimeForFile(file);
+        if (!mime) {
+          throw new Error("Формат файла не совпадает с расширением или не поддерживается");
+        }
+        if (Number(file.size) > PHOTO_MAX_BYTES) throw new Error("Файл больше 16 МБ");
+        return { file, mime };
+      });
+      for (const { file, mime } of validated) {
+        const { dataBase64, dataUrl } = await readFileAsBase64(file);
+        if (dialogContext !== ctx) return;
+        const base64Problem = validPhotoBase64(dataBase64, Math.ceil(Number(file.size) / 3) * 4);
+        if (base64Problem) throw photoBase64Error(base64Problem);
+        p.items.push({
+          file,
+          filename: file.name,
+          mimeType: mime,
+          size: file.size,
+          dataBase64,
+          dataUrl,
+          operationId: photoOperationId(),
+          uploadId: "",
+          totalChunks: 0,
+          chunkSize: 0,
+          sha256: "",
+          uploadStage: ""
+        });
+      }
+      p.busy = false;
+      p.uploadFailed = false;
+      p.uploadError = "";
+      p.uploadStage = "";
       renderPhotoBlock();
+      if (list.length > remaining) {
+        showDialogError(new Error(`Можно приложить не больше ${maxPhotos} фото — выбраны первые ${remaining}`));
+      }
     } catch (error) {
       if (dialogContext !== ctx) return;
-      ctx.photo.busy = false;
-      photoStatus(error?.message || "Не удалось прочитать файл", true);
+      p.busy = false;
+      renderPhotoBlock();
+      showDialogError(error);
+    }
+  }
+
+  async function photoFileSha256(file) {
+    try {
+      if (!file?.arrayBuffer || !crypto?.subtle?.digest) return null;
+      const buffer = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-256", buffer);
+      return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return null;
+    }
+  }
+
+  function setPhotoUploadStage(ctx, text) {
+    if (!ctx?.photo) return;
+    ctx.photo.uploadStage = text || "";
+    if (dialogContext === ctx) photoStatus(text);
+  }
+
+  async function uploadPhotoItem(entityId, ctx, item) {
+    const p = ctx.photo;
+    const baseBody = {
+      entity_type: p.entityType || "memory",
+      entity_id: Number(entityId),
+      filename: item.filename,
+      mime_type: item.mimeType,
+      operation_id: item.operationId || ""
+    };
+    const report = (percent) => {
+      const value = Math.max(0, Math.min(100, Math.round(percent)));
+      setPhotoUploadStage(ctx, `Загрузка фотографии… ${value}%`);
+    };
+    try {
+      const wholeProblem = validPhotoBase64(item.dataBase64, Math.ceil(Number(item.size) / 3) * 4);
+      if (wholeProblem) throw photoBase64Error(wholeProblem);
+      if (item.dataBase64.length <= PHOTO_DIRECT_BASE64_LIMIT) {
+        report(0);
+        try {
+          const uploaded = await request("/api/photos", {
+            method: "POST",
+            body: { ...baseBody, data_base64: item.dataBase64 }
+          });
+          if (p.photoId) dropCachedPhoto(Number(p.photoId));
+          report(100);
+          return uploaded;
+        } catch (error) {
+          // A large direct payload may be rejected by the platform before the
+          // endpoint runs. Fall back to chunked upload only in that case, so
+          // an ambiguous timeout cannot create a duplicate photo.
+          const payloadRejected = error?.status === 413 || error?.platformRejected;
+          if (!payloadRejected || item.dataBase64.length <= PHOTO_DIRECT_BASE64_SAFE_LIMIT) throw error;
+        }
+      }
+      let uploadId = item.uploadId || "";
+      let totalChunks = Number(item.totalChunks || 0);
+      let chunkSize = Number(item.chunkSize || PHOTO_UPLOAD_CHUNK_SIZE);
+      if (!uploadId) {
+        report(0);
+        const sha256 = item.sha256 || await photoFileSha256(item.file);
+        item.sha256 = sha256 || "";
+        const init = await request("/api/photos/upload/init", {
+          method: "POST",
+          body: { ...baseBody, size: Number(item.size), ...(sha256 ? { sha256 } : {}) }
+        });
+        uploadId = init?.upload_id;
+        if (!uploadId) throw new Error("Не удалось начать загрузку фотографии");
+        item.uploadId = uploadId;
+        chunkSize = Math.max(1024, Math.min(PHOTO_UPLOAD_CHUNK_SIZE, Number(init.chunk_size) || PHOTO_UPLOAD_CHUNK_SIZE));
+        totalChunks = Number(init.total_chunks) || Math.ceil(item.dataBase64.length / chunkSize);
+        item.chunkSize = chunkSize;
+        item.totalChunks = totalChunks;
+      } else {
+        chunkSize = Number(item.chunkSize || chunkSize);
+        totalChunks = Number(item.totalChunks || Math.ceil(item.dataBase64.length / chunkSize));
+      }
+      const uploadParallel = 8;
+      const totalChunksToSend = Math.ceil(item.dataBase64.length / chunkSize);
+      let completedChunks = 0;
+      for (let batchStart = 0; batchStart < totalChunksToSend; batchStart += uploadParallel) {
+        const last = Math.min(batchStart + uploadParallel, totalChunksToSend) - 1;
+        const jobs = [];
+        for (let index = batchStart; index <= last; index += 1) {
+          const offset = index * chunkSize;
+          const chunkData = item.dataBase64.slice(offset, offset + chunkSize);
+          const expectedLength = Math.min(chunkSize, item.dataBase64.length - offset);
+          const chunkProblem = validPhotoBase64(chunkData, expectedLength);
+          if (chunkProblem) {
+            const error = photoBase64Error(`часть ${index + 1}/${totalChunks}: ${chunkProblem}`);
+            error.uploadStage = `Загрузка фотографии… ${Math.round((completedChunks / Math.max(1, totalChunks)) * 100)}%`;
+            throw error;
+          }
+          jobs.push({ index, chunkData });
+        }
+        await Promise.all(jobs.map((job) => request("/api/photos/upload/chunk", {
+          method: "POST",
+          body: { upload_id: uploadId, index: job.index, data_base64: job.chunkData }
+        })));
+        completedChunks += jobs.length;
+        report((completedChunks / Math.max(1, totalChunks)) * 100);
+      }
+      report(100);
+      setPhotoUploadStage(ctx, "Завершение загрузки… 100%");
+      const finished = await request("/api/photos/upload/finish", {
+        method: "POST",
+        body: { upload_id: uploadId }
+      });
+      if (p.photoId) dropCachedPhoto(Number(p.photoId));
+      item.uploadId = "";
+      item.totalChunks = 0;
+      return finished;
+    } catch (error) {
+      error.uploadStage = p.uploadStage || "Загрузка фотографии…";
+      throw error;
     }
   }
 
   async function uploadMemoryPhoto(memoryId, ctx) {
     const p = ctx?.photo;
-    if (!p || p.mode !== "set" || !p.dataBase64) return null;
-    return await request("/api/photos", {
-      method: "POST",
-      body: {
-        entity_type: "memory",
-        entity_id: Number(memoryId),
-        filename: p.filename,
-        mime_type: p.mimeType,
-        data_base64: p.dataBase64
+    if (!p || !p.items?.length) return null;
+    const totalBytes = p.items.reduce((sum, item) => sum + (Number(item.size) || 0), 0) || 1;
+    let settledBytes = 0;
+    let state = null;
+    try {
+      while (p.items.length) {
+        const item = p.items[0];
+        const itemBytes = Number(item.size) || 1;
+        const baseDone = settledBytes;
+        const report = (percent) => {
+          const overall = Math.min(100, Math.round((baseDone + itemBytes * percent / 100) / totalBytes * 100));
+          setPhotoUploadStage(ctx, `Загрузка фотографии… ${overall}%`);
+        };
+        state = await uploadPhotoItem(memoryId, ctx, item);
+        settledBytes += itemBytes;
+        report(100);
+        p.items.shift();
       }
+      setPhotoUploadStage(ctx, "");
+      return state;
+    } catch (error) {
+      error.uploadStage = p.uploadStage || "Загрузка фотографии…";
+      throw error;
+    }
+  }
+
+  function markPhotoUploadFailed(ctx, error) {
+    if (!ctx?.photo) return;
+    ctx.photo.busy = false;
+    ctx.photo.uploadFailed = true;
+    ctx.photo.uploadStage = "";
+    ctx.photo.uploadError = apiErrorMessage(error);
+    if (dialogContext === ctx) {
+      renderPhotoBlock();
+      photoStatus("");
+    }
+  }
+
+  async function retryPhotoUpload(ctx) {
+    if (!ctx?.photo || ctx.photo.busy) return;
+    hideDialogError();
+    const memoryId = Number(ctx.photo.createdEntityId || ctx.photo.createdMemoryId || 0);
+    if (!memoryId) {
+      markPhotoUploadFailed(ctx, new Error("Сначала сохраните запись, затем повторите загрузку фото"));
+      showDialogError(new Error("Сначала сохраните запись, затем повторите загрузку фото"));
+      return;
+    }
+    ctx.photo.busy = true;
+    ctx.photo.uploadFailed = false;
+    ctx.photo.uploadError = "";
+    if (dialogContext === ctx) renderPhotoBlock();
+    photoStatus("Загружаем фото…");
+    try {
+      const state = await uploadMemoryPhoto(memoryId, ctx);
+      ctx.photo.busy = false;
+      ctx.photo.uploadFailed = false;
+      ctx.photo.uploadError = "";
+      hideDialogError();
+      if (dialogContext === ctx) {
+        appState = state || appState;
+        dialog.close();
+        render();
+      }
+    } catch (error) {
+      markPhotoUploadFailed(ctx, error);
+      showDialogError(error);
+    }
+  }
+
+  async function applyPhotoContextChanges(entityId, ctx) {
+    const p = ctx?.photo;
+    if (!p) return null;
+    let state = null;
+    for (const id of [...(p.removedIds || [])]) {
+      try {
+        state = await request(`/api/photos/${Number(id)}`, { method: "DELETE" });
+      } catch (error) {
+        if (error?.status !== 404) throw error;
+        state = await request("/api/state").catch(() => state);
+      }
+      dropCachedPhoto(Number(id));
+      p.removedIds = p.removedIds.filter((value) => Number(value) !== Number(id));
+    }
+    if (p.items?.length) {
+      const uploaded = await uploadMemoryPhoto(entityId, ctx);
+      if (uploaded) state = uploaded;
+    }
+    return state;
+  }
+
+  function trackPhotoObjectUrl(container, url, bucket = null) {
+    container.__photoObjectUrl = url;
+    photoObjectUrlOwners.set(url, { container, bucket });
+    if (bucket) bucket.add(url);
+    return url;
+  }
+
+  function revokePhotoObjectUrl(url) {
+    if (!url) return;
+    try { URL.revokeObjectURL(url); } catch {}
+    activePhotoObjectUrls.delete(url);
+    wishPhotoObjectUrls.delete(url);
+    const owner = photoObjectUrlOwners.get(url);
+    if (owner?.container && owner.container.__photoObjectUrl === url) owner.container.__photoObjectUrl = "";
+    photoObjectUrlOwners.delete(url);
+  }
+
+  function revokeContainerPhotoUrl(container) {
+    const url = container?.__photoObjectUrl;
+    if (url) {
+      revokePhotoObjectUrl(url);
+      if (container) container.__photoObjectUrl = "";
+    }
+  }
+
+  function revokePhotoUrlsWithin(root) {
+    if (!root) return;
+    for (const [url, owner] of [...photoObjectUrlOwners.entries()]) {
+      const container = owner?.container;
+      if (container === root || (container && root.contains?.(container))) revokePhotoObjectUrl(url);
+    }
+    root.querySelectorAll?.("*")?.forEach((el) => {
+      if (el.__photoLoadId) el.__photoLoadId = Number(el.__photoLoadId) + 1;
     });
   }
 
-  async function hydrateMemoryPhoto(container, photoId) {
-    if (!container || !photoId) return;
+  function decodePhotoChunkBase64(value) {
+    const text = String(value || "");
+    let binary;
     try {
-      const photo = await request(`/api/photos/${photoId}`);
-      const bytes = photo.data_base64 || "";
-      const src = `data:${photo.mime_type};base64,${bytes}`;
-      container.innerHTML = `
-        <img class="memory-photo-img" src="${src}" alt="${esc(photo.filename || "Фото")}">
-        <div class="memory-photo-meta">
-          <span>${esc(photo.filename || "Фото")} · ${esc(photoSizeLabel(photo.size))}</span>
-          <a class="secondary photo-download" href="${src}" download="${esc(photo.filename || "photo")}">Скачать оригинал</a>
-        </div>
-      `;
-    } catch (error) {
-      container.innerHTML = `<p class="photo-status is-error">${esc(error?.message || "Не удалось открыть фото")}</p>`;
+      binary = atob(text);
+    } catch {
+      const error = new Error("Повреждённые данные фотографии");
+      error.code = "INVALID_PHOTO_DATA";
+      throw error;
     }
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  const memoryPhotoCache = new Map();
+  const MEMORY_PHOTO_CACHE_MAX_ENTRIES = 24;
+  const MEMORY_PHOTO_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+
+  function dropCachedPhoto(photoId) {
+    const key = Number(photoId);
+    const entry = memoryPhotoCache.get(key);
+    if (!entry) return;
+    memoryPhotoCache.delete(key);
+    if (entry.url) {
+      try { URL.revokeObjectURL(entry.url); } catch {}
+    }
+  }
+
+  function cacheMemoryPhoto(photoId, meta, blob) {
+    const key = Number(photoId);
+    if (memoryPhotoCache.has(key)) dropCachedPhoto(key);
+    let objectUrl = "";
+    try {
+      if (typeof URL?.createObjectURL === "function") objectUrl = URL.createObjectURL(blob);
+    } catch {}
+    const entry = {
+      blob,
+      url: objectUrl,
+      filename: meta.filename || "photo",
+      mimeType: meta.mime_type || "application/octet-stream",
+      size: Number(meta.size) || blob.size,
+      sha256: String(meta.sha256 || "").toLowerCase()
+    };
+    memoryPhotoCache.set(key, entry);
+    let totalBytes = 0;
+    for (const item of memoryPhotoCache.values()) totalBytes += Number(item.size) || 0;
+    while (memoryPhotoCache.size > MEMORY_PHOTO_CACHE_MAX_ENTRIES || totalBytes > MEMORY_PHOTO_CACHE_MAX_BYTES) {
+      const oldest = memoryPhotoCache.entries().next().value;
+      if (!oldest) break;
+      dropCachedPhoto(oldest[0]);
+      totalBytes -= Number(oldest[1].size) || 0;
+    }
+    return entry;
+  }
+
+  async function savePhotoEntryToDevice(entry) {
+    const filename = entry.filename || "photo";
+    const type = entry.mimeType || "application/octet-stream";
+    try {
+      const file = new File([entry.blob], filename, { type });
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: filename });
+        showToast("Фото сохранено");
+        return;
+      }
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+    }
+    const url = URL.createObjectURL(entry.blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 60000);
+    showToast("Фото сохранено в файлы устройства");
+  }
+
+  function showPhotoDisplayFallback(container, entry, options = {}) {
+    if (!container) return;
+    const compact = Boolean(options.compact);
+    const message = "Формат не отображается в этом приложении, но оригинал сохранён.";
+    if (compact) {
+      container.innerHTML = `<button type="button" class="wish-photo-link photo-format-fallback" aria-label="${esc(message)}"><span aria-hidden="true">?</span></button>`;
+      container.querySelector(".photo-format-fallback")?.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        savePhotoEntryToDevice(entry);
+      });
+      return;
+    }
+    container.innerHTML = `
+      <p class="photo-status photo-format-fallback" role="note">${esc(message)}</p>
+      <div class="memory-photo-meta">
+        <button type="button" class="secondary photo-download" data-save-fallback>Сохранить в галерею</button>
+      </div>
+    `;
+    container.querySelector("[data-save-fallback]")?.addEventListener("click", () => {
+      savePhotoEntryToDevice(entry);
+    });
+  }
+
+  function attachPhotoDisplayError(container, entry, options = {}) {
+    const img = container.querySelector("img");
+    if (!img) return;
+    img.addEventListener("error", () => {
+      revokeContainerPhotoUrl(container);
+      showPhotoDisplayFallback(container, entry, options);
+    }, { once: true });
+  }
+
+  function renderMemoryPhoto(container, photoId, entry, photoIds = null) {
+    revokeContainerPhotoUrl(container);
+    const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob), activePhotoObjectUrls);
+    const ids = Array.isArray(photoIds) && photoIds.length ? photoIds.map(Number) : [Number(photoId)];
+    const index = Math.max(0, ids.indexOf(Number(photoId)));
+    container.innerHTML = `
+      <button type="button" class="memory-photo-open" aria-label="Открыть фотографию">
+        <img class="memory-photo-img" src="${src}" alt="${esc(entry.filename || "Фото")}">
+      </button>
+      <div class="memory-photo-meta">
+        <button type="button" class="secondary photo-download" data-save-photo="${Number(photoId)}">Сохранить в галерею</button>
+      </div>
+    `;
+    attachPhotoDisplayError(container, entry);
+    container.querySelector(".memory-photo-open")?.addEventListener("click", () => {
+      openPhotoViewer(ids, index, entry);
+    });
+    container.querySelector("[data-save-photo]")?.addEventListener("click", () => {
+      savePhotoEntryToDevice(entry);
+    });
+  }
+
+  function renderWishPhoto(container, photoId, entry) {
+    revokeContainerPhotoUrl(container);
+    const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob), wishPhotoObjectUrls);
+    container.innerHTML = `
+      <button type="button" class="wish-photo-link" data-action="open-photo-viewer" data-photo-ids="${Number(photoId)}" data-photo-index="0" aria-label="Открыть фотографию">
+        <img class="wish-photo-img" src="${src}" alt="${esc(entry.filename || "Фото")}">
+      </button>
+    `;
+    attachPhotoDisplayError(container, entry, { compact: true });
+  }
+
+  function renderMemoryPreviewPhoto(container, photoId, entry, photoIds = null) {
+    revokeContainerPhotoUrl(container);
+    const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob), activePhotoObjectUrls);
+    container.innerHTML = `<img class="memory-photo-preview-img" src="${src}" alt="${esc(entry.filename || "Фото")}">`;
+    attachPhotoDisplayError(container, entry, { compact: true });
+  }
+
+  function memoryPhotoIds(item) {
+    const list = Array.isArray(item?.photo_ids) ? item.photo_ids.map(Number).filter((id) => Number.isInteger(id) && id > 0) : [];
+    if (list.length) return list;
+    return Number(item?.photo_id) > 0 ? [Number(item.photo_id)] : [];
+  }
+
+  const photoInflightLoads = new Map();
+  const photoLoadQueue = [];
+  let photoLoadActive = 0;
+  const PHOTO_LOAD_CONCURRENCY = 2;
+
+  async function withPhotoLoadSlot(task) {
+    if (photoLoadActive >= PHOTO_LOAD_CONCURRENCY) {
+      await new Promise((resolve) => photoLoadQueue.push(resolve));
+    }
+    photoLoadActive += 1;
+    try {
+      return await task();
+    } finally {
+      photoLoadActive -= 1;
+      const next = photoLoadQueue.shift();
+      if (next) next();
+    }
+  }
+
+  const photoLazyObserver = (() => {
+    if (typeof IntersectionObserver !== "function") return null;
+    try {
+      return new IntersectionObserver((entries, observer) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          observer.unobserve(entry.target);
+          const start = entry.target.__photoHydrate;
+          if (typeof start === "function") {
+            entry.target.__photoHydrate = null;
+            start();
+          }
+        }
+      }, { rootMargin: "240px 0px" });
+    } catch {
+      return null;
+    }
+  })();
+
+  function hydratePhotoWhenVisible(container, start) {
+    if (!container) return;
+    if (!photoLazyObserver || container.isConnected === false) {
+      start();
+      return;
+    }
+    container.__photoHydrate = start;
+    photoLazyObserver.observe(container);
+  }
+
+  async function hydrateMemoryPhoto(container, photoId, options = {}) {
+    if (!container || !photoId) return;
+    revokeContainerPhotoUrl(container);
+    const cachedKey = Number(photoId);
+    const renderPhoto = options.render || null;
+    const cached = memoryPhotoCache.get(Number(photoId));
+    if (cached) {
+      // True LRU: a reused original moves to the newest position.
+      memoryPhotoCache.delete(cachedKey);
+      memoryPhotoCache.set(cachedKey, cached);
+      if (renderPhoto) renderPhoto(container, photoId, cached);
+      else renderMemoryPhoto(container, photoId, cached);
+      return;
+    }
+    const loadId = Number(container.__photoLoadId || 0) + 1;
+    container.__photoLoadId = loadId;
+    const isCurrent = () => container.__photoLoadId === loadId && container.isConnected && (options.allowOutsideDialog || dialog.open);
+    const progress = (text) => {
+      if (!isCurrent()) return;
+      container.innerHTML = `<p class="photo-meta" data-photo-progress>${esc(text)}</p>`;
+    };
+    progress("0%");
+    try {
+      let task = photoInflightLoads.get(cachedKey);
+      if (!task) {
+        task = withPhotoLoadSlot(async () => {
+          const meta = await request(`/api/photos/${photoId}`);
+          const totalSize = Number(meta.size);
+          if (!Number.isSafeInteger(totalSize) || totalSize <= 0) throw new Error("Некорректный размер фотографии");
+          const requestedChunkSize = Number(meta.chunk_size) || PHOTO_DOWNLOAD_CHUNK_SIZE;
+          const chunkSize = Math.max(1024, Math.min(requestedChunkSize, PHOTO_DOWNLOAD_CHUNK_SIZE));
+          const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
+          if (Number(meta.total_chunks) && Number(meta.total_chunks) !== totalChunks) {
+            throw new Error("Некорректные параметры загрузки фотографии");
+          }
+          const assembled = new Uint8Array(totalSize);
+          let receivedBytes = 0;
+          const downloadParallel = 8;
+          progress("0%");
+          for (let batchStart = 0; batchStart < totalChunks; batchStart += downloadParallel) {
+            const last = Math.min(batchStart + downloadParallel, totalChunks) - 1;
+            progress(`${Math.round((batchStart / totalChunks) * 100)}%`);
+            const jobs = [];
+            for (let index = batchStart; index <= last; index += 1) {
+              const offset = index * chunkSize;
+              jobs.push({ index, offset, expected: Math.min(chunkSize, totalSize - offset) });
+            }
+            const results = await Promise.all(jobs.map(async (job) => ({
+              job,
+              part: await request(`/api/photos/${photoId}/chunk?offset=${job.offset}&length=${job.expected}`)
+            })));
+            for (const { job, part } of results) {
+              if (Number(part.offset) !== job.offset || Number(part.total_size) !== totalSize) {
+                throw new Error("Получена часть фотографии с неверным смещением");
+              }
+              const bytes = decodePhotoChunkBase64(part.data_base64 || "");
+              if (bytes.length !== job.expected || Number(part.length) !== job.expected || job.offset + bytes.length > totalSize) {
+                throw new Error("Получена часть фотографии неверного размера");
+              }
+              assembled.set(bytes, job.offset);
+              receivedBytes += bytes.length;
+            }
+            progress(`${Math.min(100, Math.round((receivedBytes / totalSize) * 100))}%`);
+          }
+          if (receivedBytes !== totalSize) throw new Error("Фотография загружена не полностью");
+          progress("100%");
+          const digest = await crypto.subtle.digest("SHA-256", assembled);
+          const sha256 = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+          if (sha256 !== String(meta.sha256 || "").toLowerCase()) {
+            throw new Error("Контрольная сумма фотографии не совпала");
+          }
+          const blob = new Blob([assembled], { type: meta.mime_type || "application/octet-stream" });
+          return { meta, blob };
+        });
+        photoInflightLoads.set(cachedKey, task);
+        task.then(() => {
+          if (photoInflightLoads.get(cachedKey) === task) photoInflightLoads.delete(cachedKey);
+        }, () => {
+          if (photoInflightLoads.get(cachedKey) === task) photoInflightLoads.delete(cachedKey);
+        });
+      }
+      const loaded = await task;
+      if (!isCurrent()) return;
+      const { meta, blob } = loaded;
+      const entry = cacheMemoryPhoto(photoId, meta, blob);
+      if (renderPhoto) renderPhoto(container, photoId, entry);
+      else renderMemoryPhoto(container, photoId, entry);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (options.compact) {
+        container.innerHTML = `<span class="wish-photo-retry" role="button" data-photo-download-retry="${Number(photoId)}">Повторить</span>`;
+      } else {
+        container.innerHTML = `
+          <p class="photo-status is-error">${esc(apiErrorMessage(error))}</p>
+          <button type="button" class="secondary full photo-retry" data-photo-download-retry="${Number(photoId)}">Повторить загрузку фото</button>
+        `;
+      }
+      container.querySelector("[data-photo-download-retry]")?.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        hydrateMemoryPhoto(container, photoId, options);
+      });
+    }
+  }
+
+  function hydrateWishPhotos() {
+    document.querySelectorAll("[data-wish-photo]").forEach((container) => {
+      const photoId = Number(container.dataset.wishPhoto);
+      hydratePhotoWhenVisible(container, () => hydrateMemoryPhoto(container, photoId, {
+        allowOutsideDialog: true,
+        compact: true,
+        render: renderWishPhoto
+      }));
+    });
+  }
+
+  function hydrateMemoryPreviews() {
+    document.querySelectorAll("[data-memory-preview-photo]").forEach((container) => {
+      const ids = memoryPreviewIds(container);
+      const firstId = Number(container.dataset.memoryPreviewPhoto);
+      hydratePhotoWhenVisible(container, () => hydrateMemoryPhoto(container, firstId, {
+        allowOutsideDialog: true,
+        compact: true,
+        render: (target, photoId, entry) => renderMemoryPreviewPhoto(target, photoId, entry, ids)
+      }));
+    });
+  }
+
+  function memoryPreviewIds(container) {
+    const raw = String(container?.dataset?.photoIds || container?.dataset?.memoryPreviewPhoto || "");
+    return raw.split(",").map((value) => Number(value)).filter((id) => Number.isInteger(id) && id > 0);
+  }
+
+  let photoViewerState = null;
+  let photoViewerEl = null;
+
+  function ensurePhotoViewerEl() {
+    if (photoViewerEl) return photoViewerEl;
+    const el = document.createElement("div");
+    el.id = "photo-viewer";
+    el.className = "photo-viewer";
+    el.hidden = true;
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", "Просмотр фотографии");
+    el.innerHTML = `
+      <div class="photo-viewer-top">
+        <button type="button" class="photo-viewer-close" data-viewer-close aria-label="Закрыть просмотр">×</button>
+        <span class="photo-viewer-counter" data-viewer-counter></span>
+      </div>
+      <div class="photo-viewer-stage" data-viewer-stage></div>
+      <div class="photo-viewer-bottom">
+        <button type="button" class="secondary photo-viewer-save" data-viewer-save disabled>Сохранить в галерею</button>
+      </div>
+    `;
+    el.querySelector("[data-viewer-close]")?.addEventListener("click", () => closePhotoViewer());
+    el.querySelector("[data-viewer-save]")?.addEventListener("click", () => {
+      if (photoViewerState?.entry) savePhotoEntryToDevice(photoViewerState.entry);
+    });
+    const stage = el.querySelector("[data-viewer-stage]");
+    let swipe = null;
+    const resetTransform = () => {
+      const img = stage?.querySelector(".photo-viewer-img");
+      if (img) img.style.transform = "";
+    };
+    el.addEventListener("touchstart", (e) => {
+      if (!photoViewerState || e.touches.length !== 1) {
+        swipe = null;
+        return;
+      }
+      const touch = e.touches[0];
+      swipe = { x: touch.clientX, y: touch.clientY, edge: touch.clientX <= 28 };
+    }, { passive: true });
+    el.addEventListener("touchmove", (e) => {
+      if (!photoViewerState || !swipe || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const dx = touch.clientX - swipe.x;
+      const dy = touch.clientY - swipe.y;
+      if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 6) {
+        const img = stage.querySelector(".photo-viewer-img");
+        if (img) img.style.transform = `translateX(${dx * 0.35}px)`;
+        e.preventDefault();
+      }
+    }, { passive: false });
+    el.addEventListener("touchend", (e) => {
+      if (!photoViewerState || !swipe) return;
+      const touch = e.changedTouches[0];
+      const dx = touch ? touch.clientX - swipe.x : 0;
+      const dy = touch ? touch.clientY - swipe.y : 0;
+      const fromEdge = swipe.edge;
+      swipe = null;
+      resetTransform();
+      if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return;
+      if (dx > 0) {
+        if (fromEdge) {
+          closePhotoViewer();
+        } else if (photoViewerState.index > 0) {
+          showPhotoViewerIndex(photoViewerState.index - 1);
+        }
+      } else if (photoViewerState.index < photoViewerState.ids.length - 1) {
+        showPhotoViewerIndex(photoViewerState.index + 1);
+      }
+    }, { passive: true });
+    el.addEventListener("touchcancel", () => {
+      swipe = null;
+      resetTransform();
+    }, { passive: true });
+    photoViewerEl = el;
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function renderViewerPhoto(container, photoId, entry) {
+    if (!photoViewerState) return;
+    revokeContainerPhotoUrl(container);
+    const src = entry.url || trackPhotoObjectUrl(container, URL.createObjectURL(entry.blob), activePhotoObjectUrls);
+    container.innerHTML = `<img class="photo-viewer-img" src="${src}" alt="${esc(entry.filename || "Фото")}">`;
+    const img = container.querySelector("img");
+    img?.addEventListener("error", () => {
+      revokeContainerPhotoUrl(container);
+      container.innerHTML = `<p class="photo-status is-error" role="note">Формат не отображается в этом приложении, но оригинал сохранён. Его можно сохранить в галерею.</p>`;
+    }, { once: true });
+    photoViewerState.entry = entry;
+    const save = photoViewerState.el?.querySelector("[data-viewer-save]");
+    if (save) save.disabled = false;
+  }
+
+  function showPhotoViewerIndex(index, initialEntry = null) {
+    const state = photoViewerState;
+    if (!state) return;
+    const maxIndex = Math.max(0, state.ids.length - 1);
+    const nextIndex = Math.max(0, Math.min(maxIndex, Number(index) || 0));
+    state.index = nextIndex;
+    state.entry = initialEntry || null;
+    const stage = state.el.querySelector("[data-viewer-stage]");
+    const counter = state.el.querySelector("[data-viewer-counter]");
+    const save = state.el.querySelector("[data-viewer-save]");
+    if (counter) counter.textContent = `${nextIndex + 1} / ${state.ids.length}`;
+    if (save) save.disabled = true;
+    if (!stage) return;
+    const photoId = state.ids[nextIndex];
+    if (initialEntry) {
+      renderViewerPhoto(stage, photoId, initialEntry);
+      return;
+    }
+    hydrateMemoryPhoto(stage, photoId, {
+      allowOutsideDialog: true,
+      render: (target, id, entry) => renderViewerPhoto(target, id, entry)
+    });
+  }
+
+  function openPhotoViewer(ids, index = 0, initialEntry = null) {
+    const safeIds = (Array.isArray(ids) ? ids : [ids]).map(Number).filter((id) => Number.isInteger(id) && id > 0);
+    if (!safeIds.length) return;
+    const el = ensurePhotoViewerEl();
+    const host = dialog?.open ? dialog : document.body;
+    if (el.parentElement !== host) host.appendChild(el);
+    el.hidden = false;
+    document.documentElement.classList.add("dialog-locked");
+    photoViewerState = { ids: safeIds, index: 0, entry: initialEntry || null, el };
+    showPhotoViewerIndex(index, initialEntry);
+    syncTopControls();
+  }
+
+  function closePhotoViewer() {
+    const state = photoViewerState;
+    if (!state) return;
+    const el = state.el;
+    const stage = el.querySelector("[data-viewer-stage]");
+    if (stage) {
+      revokeContainerPhotoUrl(stage);
+      stage.__photoLoadId = Number(stage.__photoLoadId || 0) + 1;
+      stage.innerHTML = "";
+    }
+    photoViewerState = null;
+    el.hidden = true;
+    if (el.parentElement !== document.body) document.body.appendChild(el);
+    if (!dialog?.open) document.documentElement.classList.remove("dialog-locked");
+    syncTopControls();
   }
 
   function memoryItem(item) {
     // Карточка кликабельна целиком (open-memory): в списке видно несколько
-    // строк (line-clamp в CSS), полный текст — в диалоге чтения.
+    // строк (line-clamp в CSS), полный текст — в диалоге чтения. Первое фото
+    // показывается маленьким превью, а несколько вложений намекают стопкой
+    // глухих слоёв — тем же приёмом, что у группы во вкладке «Кино».
+    const photoIds = memoryPhotoIds(item);
+    const layerCount = Math.min(2, Math.max(0, photoIds.length - 1));
+    const layers = Array.from({ length: layerCount }, (_, i) => `<span class="memory-photo-stack__layer" style="--layer:${layerCount - i}" aria-hidden="true"></span>`).join("");
+    const photoPreview = photoIds.length ? `
+          <div class="memory-photo-stack" data-layers="${layerCount}">
+            ${layers}
+            <button type="button" class="memory-photo-preview" data-action="open-photo-viewer" data-photo-ids="${photoIds.join(",")}" data-photo-index="0" aria-label="${photoIds.length > 1 ? `Открыть фотографии (${photoIds.length})` : "Открыть фотографию"}">
+              <span class="memory-photo-preview-frame" data-memory-preview-photo="${photoIds[0]}"></span>
+            </button>
+          </div>` : "";
     return `
       <article class="card memory-card" data-action="open-memory" data-id="${item.id}" role="button" tabindex="0" aria-label="Открыть запись дневника">
         <div class="item-row">
+          ${photoPreview}
           <div class="item-main">
             ${item.title ? `<h3 class="item-title">${renderRichText(item.title)}</h3>` : ""}
             <p class="memory-body">${renderRichText(item.body)}</p>
             <div class="item-meta">
               <span class="memory-author">${esc(item.display_name || "Партнёр")}</span>
               <span>· ${esc(formatDay(item.day))}</span>
-              ${item.photo_id ? `<span class="memory-attachment" role="img" aria-label="Есть фотография" title="Есть фотография">${PAPERCLIP_ICON}</span>` : ""}
             </div>
           </div>
           ${itemActions([
@@ -2257,6 +3155,7 @@
     return `
       <article class="card">
         <div class="item-row">
+          ${item.photo_id ? `<div class="wish-photo" data-wish-photo="${Number(item.photo_id)}"><p class="photo-meta" data-photo-progress>0%</p></div>` : ""}
           <div class="item-main">
             ${isPrivate ? `<div class="item-meta"><span class="day-chip is-private">Личное</span></div>` : ""}
             <h3 class="item-title">${renderRichText(item.body)}</h3>
@@ -2494,6 +3393,7 @@
     return `
       <article class="card" style="opacity:0.72;">
         <div class="item-row">
+          ${item.photo_id ? `<div class="wish-photo" data-wish-photo="${Number(item.photo_id)}"><p class="photo-meta" data-photo-progress>0%</p></div>` : ""}
           <div class="item-main">
             ${Number(item.is_private) === 1 ? `<div class="item-meta"><span class="day-chip is-private">Личное</span></div>` : ""}
             <h3 class="item-title" style="text-decoration:line-through;">${renderRichText(item.body)}</h3>
@@ -9241,6 +10141,7 @@
     // Разметка ниже перезаписывается целиком — экземпляры капли снимаем
     // заранее, иначе они остались бы висеть на window-слушателях.
     destroySwitches();
+    revokePhotoUrlsWithin(appEl);
     // Акцент мог измениться (настройки/тема) — пере-применяем на каждом рендере.
     applyAccent();
     syncArchiveCachePair();
@@ -9315,6 +10216,8 @@
     mountWishesViewSwitch();
     mountPinFields();
     mountNotesLock();
+    hydrateWishPhotos();
+    hydrateMemoryPreviews();
   }
 
   // Анимация начисления XP в «Вашей истории»: карточка ритуала уже сменилась,
@@ -9960,7 +10863,18 @@
   function openDialog(config) {
     dialogContext = config;
     dialogTitle.textContent = config.title;
+    revokePhotoUrlsWithin(dialogFields);
     dialogFields.innerHTML = config.fields ?? "";
+    hydratePhotoEditThumbs();
+    const privacyToggle = dialogFields.querySelector('input[name="is_private"]');
+    if (privacyToggle && dialogContext?.photo) {
+      privacyToggle.addEventListener("change", () => {
+        if (!dialogContext?.photo) return;
+        dialogContext.photo.isPrivate = privacyToggle.checked;
+        const note = dialogFields.querySelector("[data-photo-note]");
+        if (note) note.textContent = photoNoteText(dialogContext.photo);
+      });
+    }
     syncShowYearsControl(dialogFields);
     // PIN-поля в окне (подтверждение удаления пароля) стартуют с точками:
     // mountPinFields наполняет их только после render(), который для диалога
@@ -9992,7 +10906,7 @@
     // Тап за окном / подтверждение закрытия: каждое открытие стартует чистым —
     // правки предыдущего окна и его оверлей не должны переходить в новое.
     dialogDirty = false;
-    dialogPhotoInitialMode = config.photo?.mode ?? null;
+    dialogPhotoInitialSignature = photoContextSignature(config.photo);
     hideDialogCloseConfirm();
     hideDialogError();
     dialog.showModal();
@@ -10026,6 +10940,7 @@
   }
 
   dialog.addEventListener("close", () => {
+    revokePhotoUrlsWithin(dialogFields);
     // Guard как в обработчике выше (app.js:19-24): close асинхронен, и в
     // цепочке диалогов (confirmLeaveSpace → chain → openDialog) событие close
     // предыдущего окна прибывало уже ПОСЛЕ открытия следующего — trap нового
@@ -10044,13 +10959,13 @@
   // того же диалога: второй top-layer диалог над showModal недопустим.
   // ------------------------------------------------------------------
   let dialogDirty = false;           // в окне был ввод/правка полей
-  let dialogPhotoInitialMode = null; // режим вложения-фото на момент открытия
+  let dialogPhotoInitialSignature = ""; // подпись вложений-фото на момент открытия
 
   function isDialogDirty() {
     if (!dialog.open || !dialogContext) return false;
     if (dialogDirty) return true;
     // Фото-вложение меняется кнопками, не полями: смена режима = правка.
-    if (dialogContext.photo && dialogContext.photo.mode !== dialogPhotoInitialMode) return true;
+    if (dialogContext.photo && photoContextSignature(dialogContext.photo) !== dialogPhotoInitialSignature) return true;
     // Диалоги, чьё состояние живёт вне формы (черновик менеджера группы).
     return Boolean(dialogContext.isDirty?.());
   }
@@ -10408,25 +11323,27 @@
   }
 
   dialogFields.addEventListener("click", async (e) => {
-    // Блок фото дневника: выбор файла, замена, удаление.
+    // Блок фото: выбор нескольких файлов, удаление существующих и выбранных.
     const photoBtn = e.target.closest?.("[data-photo-action]");
     if (photoBtn && dialogContext?.photo) {
       const ctx = dialogContext;
       const action = photoBtn.dataset.photoAction;
       if (ctx.photo.busy) return;
-      if (action === "pick" || action === "replace") {
+      if (action === "pick") {
         dialogFields.querySelector("[data-photo-file]")?.click();
-      } else if (action === "remove") {
-        ctx.photo.mode = ctx.photo.hadPhoto ? "keep" : "none";
-        ctx.photo.dataBase64 = "";
-        ctx.photo.dataUrl = "";
-        ctx.photo.file = null;
+      } else if (action === "retry-upload") {
+        await retryPhotoUpload(ctx);
+      } else if (action === "remove-existing") {
+        const photoId = Number(photoBtn.dataset.photoId);
+        if (photoId > 0 && !ctx.photo.removedIds.includes(photoId)) ctx.photo.removedIds.push(photoId);
         renderPhotoBlock();
-      } else if (action === "delete") {
-        ctx.photo.mode = "delete";
+      } else if (action === "restore-existing") {
+        const photoId = Number(photoBtn.dataset.photoId);
+        ctx.photo.removedIds = (ctx.photo.removedIds || []).filter((value) => Number(value) !== photoId);
         renderPhotoBlock();
-      } else if (action === "undo-delete") {
-        ctx.photo.mode = "keep";
+      } else if (action === "remove-new") {
+        const index = Number(photoBtn.dataset.photoIndex);
+        if (Number.isInteger(index) && index >= 0) ctx.photo.items.splice(index, 1);
         renderPhotoBlock();
       }
       return;
@@ -10548,14 +11465,14 @@
       operation.context.busy = false;
     }
   });
-  // Выбор файла для блока фото дневника.
+  // Выбор файлов для блока фото: можно несколько, лимит проверяет менеджер.
   dialogFields.addEventListener("change", async (e) => {
     if (!dialogContext?.photo) return;
     if (e.target.matches?.("[data-photo-file]")) {
-      const file = e.target.files?.[0];
+      const files = Array.from(e.target.files || []);
       e.target.value = "";
-      if (!file) return;
-      await selectPhotoFile(dialogContext, file);
+      if (!files.length) return;
+      await selectPhotoFiles(dialogContext, files);
     }
   });
   dialogForm.addEventListener("submit", async (e) => {
@@ -10575,6 +11492,7 @@
     if (!dialogForm.reportValidity()) return;
     const submitBtn = dialogForm.querySelector('button[type="submit"]');
     dialogSubmitting = true;
+    hideDialogError();
     if (submitBtn) submitBtn.disabled = true;
     const formData = new FormData(dialogForm);
     try {
@@ -10824,6 +11742,12 @@
     // Карточка в окне состава ведёт себя как обычная карточка кино.
     // Закрываем состав перед открытием нового окна — вложенный showModal недопустим.
     if (dialog?.open && dialogContext?.groupParts && MOVIE_CARD_DIALOG_ACTIONS.has(action)) dialog.close();
+    if (action === "open-photo-viewer") {
+      const ids = String(btn.dataset.photoIds || "").split(",").map((value) => Number(value)).filter((id) => Number.isInteger(id) && id > 0);
+      const index = Math.max(0, Number(btn.dataset.photoIndex) || 0);
+      openPhotoViewer(ids, index);
+      return;
+    }
 
     try {
       if (["add-task", "add-goal", "add-date", "add-memory", "add-wish", "add-quote", "add-place", "add-trip", "add-movie", "add-saving", "add-birthday", "add-contact"].includes(action) && partnerMissing()) {
@@ -11087,19 +12011,35 @@
           onSubmit: (fd) => request("/api/dates", { method: "POST", body: { title: fd.get("title"), day: fd.get("day"), time: fd.get("time"), monthly: fd.get("monthly") === "on", recurs: fd.get("recurs") === "on", show_years: fd.get("show_years") === "on", is_private: fd.get("is_private") === "on" } })
         });
       } else if (action === "add-memory") {
+        const photo = createPhotoContext({ entityType: "memory", maxPhotos: 5 });
         openDialog({
-          photo: { mode: "none", file: null, dataUrl: "", dataBase64: "", filename: "", mimeType: "", size: 0, busy: false, hadPhoto: false, photoId: 0 },
+          photo,
           title: "Запись в дневник",
           fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Тёплый вечер у реки"></label>
            <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required placeholder="Сегодня был тёплый вечер…"></textarea></label>
            <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(calendarKeyFromDate(new Date(), pairTimeZone()))}"></label>
            ${pairTimeHintHtml()}
-           <div class="photo-block" data-photo-block>${photoBlockInnerHtml({ mode: "none" })}</div>`,
+           <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
           onSubmit: async (fd) => {
+            const ctx = dialogContext;
             const body = { title: fd.get("title"), body: fd.get("body"), day: fd.get("day") };
-            const created = await request("/api/memories", { method: "POST", body });
-            const upload = await uploadMemoryPhoto(created.memory_id, dialogContext);
-            return upload || created;
+            let created;
+            if (ctx?.photo?.createdEntityId) {
+              const memoryId = Number(ctx.photo.createdEntityId);
+              created = await request(`/api/memories/${memoryId}`, { method: "PATCH", body });
+              created = { ...created, memory_id: memoryId };
+            } else {
+              created = await request("/api/memories", { method: "POST", body });
+              if (ctx?.photo) ctx.photo.createdEntityId = Number(created.memory_id || 0);
+            }
+            try {
+              const updated = await applyPhotoContextChanges(created.memory_id, ctx);
+              if (ctx?.photo) ctx.photo.uploadFailed = false;
+              return updated || created;
+            } catch (error) {
+              markPhotoUploadFailed(ctx, error);
+              throw error;
+            }
           }
         });
       } else if (action === "add-note") {
@@ -11120,13 +12060,36 @@
           }
         });
       } else if (action === "add-wish") {
+        const photo = createPhotoContext({ entityType: "wish", maxPhotos: 1 });
         openDialog({
+          photo,
           title: "Новое желание",
           fields: `<label class="field"><span>О чём мечтаете?</span><input name="body" data-fmt="none" maxlength="300" required placeholder="Плёночный фотоаппарат"></label>
            <label class="field"><span>Уточнение (необязательно)</span><textarea name="comment" data-fmt="** _ __ ~~" rows="3" maxlength="500" placeholder="Размер, цвет, где купить или чем можно заменить"></textarea></label>
            <label class="field"><span>Ссылка (необязательно)</span><input name="url" type="url" placeholder="https://example.com"></label>
-           <label class="field"><span><input type="checkbox" name="is_private"> Личное — партнёр не увидит, пока вы не поделитесь</span></label>`,
-          onSubmit: (fd) => request("/api/wishes", { method: "POST", body: { body: fd.get("body"), comment: fd.get("comment"), url: wishUrlFromInput(fd.get("url")), is_private: fd.get("is_private") === "on" } })
+           <label class="field"><span><input type="checkbox" name="is_private"> Личное — партнёр не увидит, пока вы не поделитесь</span></label>
+           <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
+          onSubmit: async (fd) => {
+            const ctx = dialogContext;
+            const body = { body: fd.get("body"), comment: fd.get("comment"), url: wishUrlFromInput(fd.get("url")), is_private: fd.get("is_private") === "on" };
+            let created;
+            if (ctx?.photo?.createdEntityId) {
+              const wishId = Number(ctx.photo.createdEntityId);
+              created = await request(`/api/wishes/${wishId}`, { method: "PATCH", body });
+              created = { ...created, wish_id: wishId };
+            } else {
+              created = await request("/api/wishes", { method: "POST", body: { body: fd.get("body"), comment: fd.get("comment"), url: wishUrlFromInput(fd.get("url")), is_private: fd.get("is_private") === "on" } });
+              if (ctx?.photo) ctx.photo.createdEntityId = Number(created.wish_id || 0);
+            }
+            try {
+              const updated = await applyPhotoContextChanges(created.wish_id, ctx);
+              if (ctx?.photo) ctx.photo.uploadFailed = false;
+              return updated || created;
+            } catch (error) {
+              markPhotoUploadFailed(ctx, error);
+              throw error;
+            }
+          }
         });
       } else if (action === "add-quote") {
         openDialog({
@@ -11769,12 +12732,13 @@
           showToast("Запись не найдена");
           return;
         }
+        const photoIds = memoryPhotoIds(item);
         openDialog({
           title: "Запись дневника",
           fields: `
             ${item.title ? `<h3 class="memory-view-title">${renderRichText(item.title)}</h3>` : ""}
-            ${item.photo_id ? `<div class="memory-photo" data-memory-photo="${Number(item.photo_id)}"><p class="photo-meta">Загружаем фото…</p></div>` : ""}
             <div class="memory-view-body">${renderRichText(item.body || "")}</div>
+            ${photoIds.map((photoId) => `<div class="memory-photo" data-memory-photo="${photoId}"><p class="photo-meta" data-photo-progress>0%</p></div>`).join("")}
             <div class="item-meta" style="margin-top:12px;">
               <span>${esc(item.display_name || "Партнёр")}</span>
               <span>· ${esc(formatDay(item.day))}</span>
@@ -11784,7 +12748,12 @@
           cancelLabel: "Закрыть",
           onSubmit: async () => appState
         });
-        if (item.photo_id) hydrateMemoryPhoto(dialogFields.querySelector("[data-memory-photo]"), item.photo_id);
+        dialogFields.querySelectorAll("[data-memory-photo]").forEach((container) => {
+          const photoId = Number(container.dataset.memoryPhoto);
+          hydrateMemoryPhoto(container, photoId, {
+            render: (target, id, entry) => renderMemoryPhoto(target, id, entry, photoIds)
+          });
+        });
       } else if (action === "open-note") {
         // Чтение личной заметки: тот же полноэкранный стиль, что у записи
         // дневника — без кнопки сохранения, закрытие плавающей «×».
@@ -11909,35 +12878,26 @@
             }
           });
         } else if (type === "memories") {
-          const hasPhoto = Boolean(item.photo_id);
+          const photo = createPhotoContext({ entityType: "memory", maxPhotos: 5, existing: memoryPhotoIds(item) });
+          photo.createdEntityId = Number(id) || 0;
           openDialog({
             title: "Редактировать запись",
-            photo: {
-              mode: hasPhoto ? "keep" : "none",
-              file: null,
-              dataUrl: "",
-              dataBase64: "",
-              filename: "",
-              mimeType: "",
-              size: 0,
-              busy: false,
-              hadPhoto: hasPhoto,
-              photoId: Number(item.photo_id) || 0
-            },
+            photo,
             fields: `<label class="field"><span>Заголовок (необязательно)</span><input name="title" data-fmt="none" maxlength="180" placeholder="Без заголовка" value="${esc(item.title || "")}"></label>
              <label class="field"><span>Воспоминание</span><textarea name="body" rows="4" maxlength="2000" required>${esc(item.body || "")}</textarea></label>
              <label class="field"><span>Дата записи</span><input type="date" name="day" value="${esc(item.day || "")}"></label>
              ${pairTimeHintHtml()}
-             <div class="photo-block" data-photo-block>${photoBlockInnerHtml({ mode: hasPhoto ? "keep" : "none" })}</div>`,
+             <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
             onSubmit: async (fd) => {
               const ctx = dialogContext;
               const body = { body: fd.get("body"), title: fd.get("title"), day: fd.get("day") };
               let state = await request(`/api/memories/${id}`, { method: "PATCH", body });
-              if (ctx?.photo?.mode === "delete" && item.photo_id) {
-                state = await request(`/api/photos/${Number(item.photo_id)}`, { method: "DELETE" });
-              } else if (ctx?.photo?.mode === "set") {
-                const uploaded = await uploadMemoryPhoto(id, ctx);
-                if (uploaded) state = uploaded;
+              try {
+                const updated = await applyPhotoContextChanges(id, ctx);
+                if (updated) state = updated;
+              } catch (error) {
+                markPhotoUploadFailed(ctx, error);
+                throw error;
               }
               // PD-MEMORIES-001: смена day меняет порядок ленты — архив
               // перезагружаем целиком, а не патчим кэш точечно.
@@ -11964,17 +12924,32 @@
             }
           });
         } else if (type === "wishes") {
+          const photo = createPhotoContext({ entityType: "wish", maxPhotos: 1, existing: item.photo_id ? [item.photo_id] : [], isPrivate: Number(item.is_private) === 1 });
+          photo.createdEntityId = Number(id) || 0;
           openDialog({
+            photo,
             title: "Редактировать желание",
             fields: `<label class="field"><span>О чём мечтаете?</span><input name="body" data-fmt="none" maxlength="300" required value="${esc(item.body || "")}"></label>
            <label class="field"><span>Уточнение (необязательно)</span><textarea name="comment" data-fmt="** _ __ ~~" rows="3" maxlength="500" placeholder="Размер, цвет, где купить или чем можно заменить">${esc(item.comment || "")}</textarea></label>
-           <label class="field"><span>Ссылка (необязательно)</span><input name="url" type="url" placeholder="https://example.com" value="${esc(item.url || "")}"></label>`,
+           <label class="field"><span>Ссылка (необязательно)</span><input name="url" type="url" placeholder="https://example.com" value="${esc(item.url || "")}"></label>
+           <label class="field"><span><input type="checkbox" name="is_private" ${Number(item.is_private) === 1 ? "checked" : ""}> Личное — партнёр не увидит, пока вы не поделитесь</span></label>
+           <div class="photo-block" data-photo-block>${photoBlockInnerHtml(photo)}</div>`,
             onSubmit: async (fd) => {
+              const ctx = dialogContext;
               const body = { body: fd.get("body") };
               if (fd.get("comment") !== undefined) body.comment = fd.get("comment");
               if (fd.get("url") !== undefined) body.url = fd.get("url");
-              const state = await request(`/api/wishes/${id}`, { method: "PATCH", body });
-              patchArchiveItem("wishes", id, body);
+              if (fd.get("is_private") !== undefined) body.is_private = fd.get("is_private") === "on";
+              let state = await request(`/api/wishes/${id}`, { method: "PATCH", body });
+              try {
+                const updated = await applyPhotoContextChanges(id, ctx);
+                if (updated) state = updated;
+              } catch (error) {
+                markPhotoUploadFailed(ctx, error);
+                throw error;
+              }
+              removeFromArchiveCache("wishes", id);
+              await revalidateArchiveCache();
               return state;
             }
           });
@@ -12526,6 +13501,7 @@
       // Данные не изменились — перерисовка не нужна: она сбрасывает ввод,
       // выделение текста и фокус. Доступ партнёрши тоже считаем изменением.
       const unchanged = deepEqual(next, appState) && !floPartnerChanged;
+      const changedArchiveTypes = archiveTypesForStateChange(appState, next);
       appState = next;
       if (gainedPartner) showToast("Партнёр в пространстве!");
       if (unchanged) return;
@@ -12535,9 +13511,9 @@
       await preloadPairAvatars();
       // Изменение мог сделать и партнёр: его удаления, правки и «сделать
       // личной» не проходят через локальные кэш-патчи. Сразу показываем новое
-      // состояние, параллельно перезагружаем страницы архива и доснимаем
-      // вторым рендером.
-      const revalidated = revalidateArchiveCache();
+      // состояние, параллельно перезагружаем страницы только изменившихся
+      // архивов и доснимаем вторым рендером.
+      const revalidated = revalidateArchiveCache(changedArchiveTypes);
       render();
       await revalidated;
       render();

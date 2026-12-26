@@ -8,8 +8,8 @@ Production-база и production-деплой в рамках этих рабо
   `app9029409841`, Mini App `/app`.
 - Единственное актуальное ядро API: `tgcloud/lib/worker.js`; единственная
   актуальная схема: `tgcloud/schema.js` + `ensureSchema`.
-- **40 пользовательских таблиц**, включая `photos` и `memories.photo_id`.
-- **17 SQL-триггеров** в `tgcloud/lib/triggers-defs.js`; установка/проверка —
+- **43 пользовательские таблицы** (числа обновлены 2026-12-26 под текущую схему), включая `photos` и `memories.photo_id`.
+- **19 SQL-триггеров** в `tgcloud/lib/triggers-defs.js`; установка/проверка —
   `tasks/installTriggers.js`, `tasks/verifyTriggers.js`.
 - Удалены Cloudflare-компоненты: корневой `worker.js`, `wrangler.jsonc`,
   `scripts/port_worker_core.py`, `scripts/dev-stand.mjs`, зависимость
@@ -86,7 +86,7 @@ Production-база и production-деплой в рамках этих рабо
   транспорт JSON-моста.
 - Форматы: JPEG, PNG, WebP, GIF, HEIC/HEIF; проверяются MIME, расширение,
   сигнатура; исходные имя/MIME/байты сохраняются.
-- Лимит 8 МБ на файл; тело `/api/photos` до 12 МБ.
+- Лимит 16 МБ на файл; тело `/api/photos` до 24 МБ.
 - Тестовые фикстуры: реальные JPEG/PNG/WebP/GIF и валидные HEIC/HEIF 32×24;
   `tests/test_photos_api.test.mjs` проверяет SHA-256, размеры, MIME, имя,
   байтовую идентичность, права 404 и каскадное удаление.
@@ -95,8 +95,8 @@ Production-база и production-деплой в рамках этих рабо
 
 ## G. Диагностика и staging
 
-- `tgcloud/tasks/schemaHealth.js` — read-only проверка 40 таблиц, ключевых
-  колонок, 17 триггеров, лишних таблиц/колонок/триггеров и сирот; не выполняет
+- `tgcloud/tasks/schemaHealth.js` — read-only проверка 43 таблиц, ключевых
+  колонок, 19 триггеров, лишних таблиц/колонок/триггеров и сирот; не выполняет
   очистку и не меняет данные.
 - `tests/test_schema_health.test.mjs` сверяет список таблиц со `schema.js` и
   проверяет отсутствие write-операций.
@@ -109,7 +109,7 @@ Production-база и production-деплой в рамках этих рабо
 ## H. Тестирование
 
 - `npm ci` — успешно.
-- `npm test` — **1402 теста, 1402 passed, 0 failed, 0 skipped**.
+- `npm test` — **1475 тестов, 1475 passed, 0 failed, 0 skipped** (на 2026-12-25; на 2026-12-26 — 1481).
 - `python -m pytest -q tests` — **252 passed, 0 failed**.
 - `python -m compileall -q .` — успешно.
 - `node --check` для всех `.js`/`.mjs` в `tgcloud/`, `public/`, `scripts/` —
@@ -121,7 +121,7 @@ Production-база и production-деплой в рамках этих рабо
 ## I. Остаточные риски
 
 1. **Production-схема и триггеры**: до релиза нужно сверить схему после
-   `migrate` (40 таблиц, `photos`, `photo_id`) и установить 17 триггеров.
+   `migrate` (43 таблицы, `photos`, `photo_id`) и установить 19 триггеров.
    Критичность: высокая.
 2. **Staging-проверка headers/photos/cron** не выполнена в реальном домене.
    Критичность: средняя; нужна отдельная staging-база и разрешённый push.

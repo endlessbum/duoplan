@@ -45,13 +45,14 @@ function makeEnv({ context = {}, dirty = false, submitting = false, photoInitial
   const confirmLeave = { addEventListener: (n, fn) => listeners.leave.push([n, fn]) };
   const api = new Function(
     "dialog", "dialogContext", "dialogConfirm", "dialogConfirmText", "dialogConfirmStay", "dialogConfirmLeave",
-    "dialogDirty", "dialogPhotoInitialMode", "dialogSubmitting", "document", "dialogForm",
+    "dialogDirty", "dialogPhotoInitialSignature", "dialogSubmitting", "document", "dialogForm", "photoContextSignature",
     `${fragment}\nreturn { isDialogDirty, requestDialogClose, onDialogBackdropClick, onDialogCancel, markDialogDirtyOnEdit };`
   )(
     dialog, context, confirm, confirmText, confirmStay, confirmLeave,
     dirty, photoInitial, submitting,
     { querySelector: (sel) => (menuOpen && sel === ".item-actions.is-open" ? {} : null) },
-    { addEventListener: (name, fn) => listeners.form.push([name, fn]) }
+    { addEventListener: (name, fn) => listeners.form.push([name, fn]) },
+    (photo) => photo ? JSON.stringify({ existing: (photo.existing || []).map((x) => Number(x.photoId)), removed: (photo.removedIds || []).map(Number), items: (photo.items || []).map((i) => i.filename || "") }) : ""
   );
   return { api, dialog, confirm, confirmStay, listeners };
 }
@@ -73,12 +74,12 @@ test("окно с вводом показывает подтверждение �
 
 test("изменения: поля, фото-вложение и состояние вне формы", () => {
   equal(makeEnv({ dirty: true }).api.isDialogDirty(), true, "ввод в поля не считается изменением");
-  const photo = makeEnv({ context: { photo: { mode: "delete" } }, photoInitial: "keep" });
-  equal(photo.api.isDialogDirty(), true, "смена режима фото-вложения не считается изменением");
+  const photo = makeEnv({ context: { photo: { existing: [], removedIds: [5], items: [] } }, photoInitial: JSON.stringify({ existing: [], removed: [], items: [] }) });
+  equal(photo.api.isDialogDirty(), true, "удаление фото-вложения не считается изменением");
   const hook = makeEnv({ context: { isDirty: () => true } });
   equal(hook.api.isDialogDirty(), true, "isDirty диалога игнорируется");
-  equal(makeEnv({ context: { photo: { mode: "keep" } }, photoInitial: "keep" }).api.isDialogDirty(), false,
-    "неизменный режим фото не считается правкой");
+  equal(makeEnv({ context: { photo: { existing: [], removedIds: [], items: [] } }, photoInitial: JSON.stringify({ existing: [], removed: [], items: [] }) }).api.isDialogDirty(), false,
+    "неизменное фото не считается правкой");
   equal(makeEnv({ context: { isDirty: () => false } }).api.isDialogDirty(), false, "isDirty=false трактуется как правка");
 });
 
@@ -159,7 +160,7 @@ test("слушатели навешаны: клик и cancel на окно, в�
 test("открытие окна сбрасывает правки предыдущего, закрытое окно не считается изменённым", () => {
   const open = appJs.slice(appJs.indexOf("function openDialog("), appJs.indexOf("function sureLabel()"));
   match(open, /dialogDirty = false;/);
-  match(open, /dialogPhotoInitialMode = config\.photo\?\.mode \?\? null;/);
+  match(open, /dialogPhotoInitialSignature = photoContextSignature\(config\.photo\);/);
   match(open, /hideDialogCloseConfirm\(\);\s*hideDialogError\(\);\s*dialog\.showModal\(\);/);
   // Разметка тулбара вписывается в value без событий — правку отмечает сам обработчик.
   match(appJs, /applyFmtMarker\(field, btn\.dataset\.fmt\);[\s\S]{0,220}?dialogDirty = true;/);

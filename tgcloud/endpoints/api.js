@@ -8,17 +8,34 @@ import { EndpointError } from 'sdk';
 import { api as handleApi, HttpError } from '../lib/worker.js';
 import { makeEnvAsync } from '../lib/env.js';
 
-function buildRequest(input, ctx, method, bodyText) {
+function buildRequest(input, ctx, method, bodyText, bodyBytes, requestId) {
   const headers = {
-    'content-length': String(new TextEncoder().encode(bodyText).length),
+    'content-length': String(bodyBytes.byteLength),
     'x-timezone': typeof input?.timezone === 'string' ? input.timezone : '',
     'x-telegram-init-data': '',
+    'x-request-id': requestId,
   };
   return {
     method,
     tgUser: ctx.initData.user,
     headers: {
       get: (name) => headers[String(name).toLowerCase()] ?? null,
+    },
+    // Тело отдаём уже закодированными байтами: readJson читает поток и не
+    // кодирует строку второй раз.
+    body: {
+      getReader() {
+        let sent = false;
+        return {
+          async read() {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bodyBytes };
+          },
+          async cancel() {},
+          releaseLock() {},
+        };
+      },
     },
     async text() {
       return bodyText;
@@ -30,6 +47,12 @@ function buildRequest(input, ctx, method, bodyText) {
 }
 
 export default async function (input, ctx) {
+  const requestId = (() => {
+    try { return globalThis.crypto?.randomUUID?.() || `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`; }
+    catch { return `req-${Date.now()}`; }
+  })();
+  const path = String(input?.path || '/api/state');
+  const method = String(input?.method || 'GET').toUpperCase();
   if (!ctx?.initData?.user?.id) {
     throw new EndpointError('Сессия Telegram истекла. Откройте приложение заново.', {
       code: 'AUTH_EXPIRED',
@@ -37,11 +60,10 @@ export default async function (input, ctx) {
     });
   }
 
-  const path = String(input?.path || '/api/state');
-  const method = String(input?.method || 'GET').toUpperCase();
   const query = input?.query && typeof input.query === 'object' ? input.query : {};
   const body = input?.body === undefined ? {} : input.body;
   const bodyText = JSON.stringify(body);
+  const bodyBytes = new TextEncoder().encode(bodyText);
 
   const searchParams = {
     get: (key) => (Object.prototype.hasOwnProperty.call(query, key) ? String(query[key]) : null),
@@ -60,18 +82,32 @@ export default async function (input, ctx) {
   };
 
   try {
-    const response = await handleApi(buildRequest(input, ctx, method, bodyText), await makeEnvAsync(), url, null);
+    const response = await handleApi(buildRequest(input, ctx, method, bodyText, bodyBytes, requestId), await makeEnvAsync(), url, null);
     if (response && typeof response === 'object' && typeof response.body === 'string') {
       return JSON.parse(response.body);
     }
     return response;
   } catch (error) {
     if (error instanceof HttpError) {
+      console.error('api_endpoint_error', JSON.stringify({
+        requestId, path, method,
+        error: String(error.message || error), code: error.code || 'REQUEST_ERROR',
+      }));
       throw new EndpointError(error.message, {
         code: error.code || 'REQUEST_ERROR',
         status: error.status || 400,
+        requestId,
       });
     }
-    throw error;
+    console.error('api_endpoint_unexpected_error', JSON.stringify({
+      requestId, path, method,
+      errorType: error?.name || typeof error, error: String(error?.message || error),
+      stack: String(error?.stack || ''),
+    }));
+    throw new EndpointError(`Не удалось выполнить запрос. Код запроса: ${requestId}`, {
+      code: 'INTERNAL_ERROR',
+      status: 500,
+      requestId,
+    });
   }
 }

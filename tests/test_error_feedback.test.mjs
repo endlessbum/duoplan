@@ -62,9 +62,10 @@ test("тост и ошибка диалога идут через одну фу�
 });
 
 test("уведомления входа и выхода логируют сбой, но не бросают его наружу", () => {
-  match(workerJs, /join notification failed", error\)\);/);
-  match(workerJs, /leave notification failed", error\)\);/);
+  match(workerJs, /console\.error\("partner presence notification failed", error\)\)/);
   ok(!/\.catch\(\(\)\s*=>\s*\{\s*\}\)/.test(workerJs), "в worker.js остался молчаливый catch");
   // Порядок важен: ошибка уведомления не должна отменять уже применённую запись.
-  match(workerJs, /\.catch\(\(error\) => console\.error\("join notification failed", error\)\);\s*if \(ctx\?\.waitUntil\)/);
+  match(workerJs, /\.catch\(\(error\) => console\.error\("partner presence notification failed", error\)\);\s*if \(ctx\?\.waitUntil\)/);
+  match(workerJs, /schedulePartnerPresenceNotice\(env, pair\.user_a, "joined"/);
+  match(workerJs, /schedulePartnerPresenceNotice\(env, partnerId, "left"/);
 });

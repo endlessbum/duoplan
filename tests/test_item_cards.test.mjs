@@ -557,6 +557,7 @@ test("memoryItem: заголовок, свёрнутое тело и клик-р
       "function partnerMissing() { return false; }",
       extractBraced("function richInline"),
       extractBraced("function renderRichText"),
+      extractBraced("function memoryPhotoIds"),
       extractBraced("function memoryItem"),
       "return memoryItem;"
     ].join("\n")

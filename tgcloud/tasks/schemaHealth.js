@@ -6,7 +6,7 @@ import { TRIGGERS, auditTriggerDefinitions } from '../lib/triggers-defs.js';
 
 export const EXPECTED_TABLES = [
   'app_meta', 'closed_codes', 'rate_limits', 'users', 'pairs', 'pair_members', 'member_stats',
-  'tasks', 'dates', 'daily_rolls', 'daily_completions', 'memories', 'photos', 'notes', 'quotes',
+  'tasks', 'dates', 'daily_rolls', 'daily_completions', 'memories', 'photos', 'photo_data_chunks', 'photo_uploads', 'photo_upload_chunks', 'notes', 'quotes',
   'wishes', 'places', 'trips', 'goals', 'goal_items', 'savings', 'savings_deposits', 'movies',
   'movie_groups', 'movie_group_items', 'movie_ratings', 'cycle_profiles', 'cycle_periods',
   'cycle_logs', 'cycle_measurements', 'cycle_meds', 'cycle_med_logs', 'health_meds',
@@ -16,7 +16,11 @@ export const EXPECTED_TABLES = [
 
 const CRITICAL_COLUMNS = {
   memories: ['id', 'pair_id', 'author_id', 'body', 'day', 'created_at', 'title', 'photo_id'],
-  photos: ['id', 'pair_id', 'owner_id', 'entity_type', 'entity_id', 'filename', 'extension', 'mime_type', 'size', 'sha256', 'data', 'created_at'],
+  wishes: ['id', 'pair_id', 'owner_id', 'body', 'done', 'done_at', 'created_at', 'url', 'comment', 'is_private', 'shared_at', 'photo_id'],
+  photos: ['id', 'pair_id', 'owner_id', 'entity_type', 'entity_id', 'filename', 'extension', 'mime_type', 'size', 'sha256', 'data', 'operation_id', 'created_at'],
+  photo_data_chunks: ['photo_id', 'chunk_index', 'size', 'data'],
+  photo_uploads: ['id', 'owner_id', 'pair_id', 'entity_type', 'entity_id', 'filename', 'extension', 'mime_type', 'size', 'chunk_size', 'total_chunks', 'sha256', 'operation_id', 'status', 'result_photo_id', 'result_json', 'started_at', 'completed_at', 'created_at', 'expires_at'],
+  photo_upload_chunks: ['upload_id', 'chunk_index', 'size', 'data'],
   daily_rolls: ['pair_id', 'day', 'daily_value'],
 };
 
@@ -71,6 +75,8 @@ export default async function () {
   const orphanChecks = [
     ['ORPHAN_SAVINGS_DEPOSITS', 'SELECT COUNT(*) AS n FROM savings_deposits d WHERE NOT EXISTS (SELECT 1 FROM savings s WHERE s.id = d.saving_id)'],
     ['ORPHAN_MEMORY_PHOTOS', "SELECT COUNT(*) AS n FROM photos p WHERE p.entity_type='memory' AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = p.entity_id)"],
+    ['ORPHAN_WISH_PHOTOS', "SELECT COUNT(*) AS n FROM photos p WHERE p.entity_type='wish' AND NOT EXISTS (SELECT 1 FROM wishes w WHERE w.id = p.entity_id)"],
+    ['ORPHAN_PHOTO_CHUNKS', "SELECT COUNT(*) AS n FROM photo_data_chunks c WHERE NOT EXISTS (SELECT 1 FROM photos p WHERE p.id = c.photo_id)"],
     ['ORPHAN_PAIR_MEMBERS', 'SELECT COUNT(*) AS n FROM pair_members pm WHERE NOT EXISTS (SELECT 1 FROM pairs p WHERE p.id = pm.pair_id)'],
     ['ORPHAN_USER_PAIR', 'SELECT COUNT(*) AS n FROM users u WHERE u.pair_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pairs p WHERE p.id = u.pair_id)'],
     ['ORPHAN_PAIR_USERS', 'SELECT COUNT(*) AS n FROM pairs p WHERE p.user_a IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.tg_id = p.user_a)'],
